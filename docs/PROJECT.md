@@ -1,57 +1,63 @@
 # DesktopTranslation — 桌面即時翻譯工具
 
 > **開發者：Ramen Cat Studio**
-> **版本：v1.1.0**
+> **適用版本：v1.3.0**
 > **授權：MIT License**
 
 ## 產品概述
 
-DesktopTranslation 是一款 Windows 桌面翻譯工具，靈感來自 DeepL 的快速翻譯功能。使用者只需雙擊 Ctrl+C，即可將選取的文字即時翻譯並顯示在浮動視窗中。核心使用免費的 Google Translate，同時支援 LLM（Claude / OpenAI）作為進階翻譯引擎。
+DesktopTranslation 是一款 Windows 桌面翻譯工具，靈感來自 DeepL 的快速翻譯功能。使用者只需雙擊 Ctrl+C，即可將選取的文字即時翻譯並顯示在浮動視窗中。核心使用免費的翻譯服務（Microsoft、Google 等互相備援），同時支援 AI（Claude / OpenAI / Gemini）作為進階翻譯引擎。
 
 ## 核心功能
 
 ### 翻譯觸發
 - **雙擊 Ctrl+C**：在 400ms 內連按兩次 Ctrl+C，自動讀取剪貼簿內容並翻譯
 - 第一次 Ctrl+C 正常複製文字，第二次觸發翻譯（不影響原有複製行為）
-- 使用 Win32 低階鍵盤 Hook（WH_KEYBOARD_LL），支援 VK_LCONTROL / VK_RCONTROL
+- 只翻譯這次新複製的內容：沒有複製到東西（沒選字、在終端機裡是中斷程式）就不動作
+- 使用 Win32 低階鍵盤 Hook（WH_KEYBOARD_LL），跑在自己的執行緒上，每 30 秒重新安裝一次，避免被 Windows 悄悄移除
+- 程式只會有一個；再點一次圖示是叫出原本那個的視窗
 
 ### 語言偵測與翻譯
-- **自動偵測語言**：基於 Unicode 字元範圍分析（CJK、假名、韓字、西里爾、阿拉伯等）
-- **翻譯方向**：非中文 → 繁體中文；中文 → 英文
-- **手動覆寫**：左右語言下拉選單可手動選擇來源/目標語言
+- **自動偵測語言**：在本機依文字種類與用字判斷（分得出繁中、簡中、日文漢字、中英夾雜），沒把握時採用翻譯服務回報的語言
+- **翻譯方向**：非中文 → 繁體中文；中文 → 上次為中文選的語言（一開始是英文）
+- **手動覆寫**：左右語言下拉選單可為眼前這段文字指定來源/目標語言
 - **語言互換**：⇄ 按鈕一鍵將翻譯結果移到輸入區並反向翻譯
 - **支援語言**：繁體中文、簡體中文、English、日本語、한국어、Français、Deutsch、Español、Português、Русский、ไทย、Tiếng Việt、العربية
 
 ### 翻譯引擎
-- **Google Translate**（預設）：使用 GTranslate 套件，免費、無需 API Key
-- **LLM**（可選）：支援 Claude（Anthropic）和 OpenAI，需自備 API Key
-- 引擎切換：主視窗標題列的 Segmented Control [ Google | LLM ]
-- LLM 未設定 API Key 時按鈕灰色禁用，點擊顯示設定提示
+- **免費翻譯**（預設）：使用 GTranslate 套件，無需 API Key；依序 Microsoft → Google → Bing → Yandex，失敗或 1.5 秒沒回應就問下一個
+- **AI 翻譯**（可選）：支援 Claude（可用訂閱附的 API 額度）、OpenAI 和 Gemini，需自備 API Key；Claude 的譯文邊翻邊顯示
+- AI 失敗時自動改用免費翻譯，視窗底下寫明原因，接下來 1 分鐘不再問 AI
+- 引擎切換：主視窗標題列 [ 免費 | Claude ]（右邊是設定裡選的那一家）
+- 還沒填 API Key 時按 AI 的按鈕會打開設定
+- PDF、終端機複製來的斷行會先接回完整句子；超過單次長度的文字分段翻譯，一次最多 10,000 字
 
 ### 浮動視窗
 - **左右分欄**：左邊輸入（可編輯）、右邊翻譯結果（唯讀可選取）
 - **語言選擇列**：上方統一的語言 ComboBox + ⇄ 互換按鈕
-- **自動重新翻譯**：編輯左邊文字後 500ms debounce 自動重新翻譯
+- **自動重新翻譯**：編輯左邊文字，停下 0.5 秒（AI 為 1 秒）後自動重新翻譯；輸入法組字中不送出
+- **複製譯文**：沒有選取文字時按 Ctrl+C，或按複製按鈕
+- **文字大小**：Ctrl + 滾輪調整，Ctrl+0 恢復
 - **置頂切換**：圖釘按鈕控制是否常駐最上層
-- **位置記憶**：記住視窗位置和大小，下次開啟時恢復
+- **位置記憶**：記住視窗位置和大小，下次開啟時恢復；跑到螢幕外會自動移回來
 - **可拖曳**：自訂標題列支援滑鼠拖曳
 
 ### 系統匣
 - **常駐圖示**：藍色「T」圖示（Ai-iro #4A6FA5）
-- **左鍵點擊**：顯示/隱藏翻譯視窗
-- **右鍵選單**：顯示主視窗、翻譯引擎切換、開機自啟動、設定、關於、結束
+- **左鍵點擊**：顯示/隱藏翻譯視窗（沒有置頂時是叫到最前面）
+- **右鍵選單**：顯示主視窗、翻譯引擎切換、開機自啟動、設定、檢查更新、關於、結束
 
 ### 設定
-- 翻譯引擎選擇（Google / LLM）
-- LLM Provider（Claude / OpenAI）+ API Key
+- 翻譯引擎選擇（免費翻譯 / AI 翻譯）
+- AI 服務（Claude / OpenAI / Gemini）、模型、API Key、連線測試
 - 開機自啟動（Registry Run Key）
 - 雙擊間隔閾值（預設 400ms）
-- TTS 語速調整
+- 朗讀速度調整
 - 主題（跟隨系統 / 淺色 / 深色）
 
 ### 額外功能
-- **TTS 朗讀**：左右兩邊各有喇叭按鈕，朗讀原文或翻譯結果
-- **翻譯歷史**：底部可展開面板，保存最近 50 筆翻譯
+- **TTS 朗讀**：左右兩邊各有喇叭按鈕，朗讀原文或翻譯結果；再按一次停止，沒有該語言的語音會說明
+- **翻譯歷史**：底部可展開面板，最近 50 筆加密存在本機，可清空
 - **一鍵複製**：右欄複製按鈕將翻譯結果存入剪貼簿
 
 ## 技術架構
@@ -66,13 +72,12 @@ DesktopTranslation 是一款 Windows 桌面翻譯工具，靈感來自 DeepL 的
 
 | 套件 | 用途 |
 |------|------|
-| GTranslate | Google Translate（免費，無需 API Key） |
-| Polly | 翻譯 API 重試策略（指數退避，2 次重試，10s 超時） |
-| Claudia | Claude API SDK |
+| GTranslate | Microsoft、Google、Bing、Yandex 免費翻譯（無需 API Key） |
+| Polly | 時限與重試（免費翻譯總時限 20 秒、暫時性錯誤重試 1 次；AI 的時限隨字數增加） |
+| Anthropic | Claude 官方 .NET SDK |
 | OpenAI | OpenAI 官方 .NET SDK |
-| H.NotifyIcon.Wpf | WPF 系統匣圖示（備用） |
 | System.Speech | TTS 文字轉語音 |
-| System.Security.Cryptography.ProtectedData | DPAPI 加密 API Key |
+| System.Security.Cryptography.ProtectedData | DPAPI 加密 API Key 與翻譯歷史 |
 
 ### 專案結構
 
@@ -83,27 +88,39 @@ DesktopTranslation/
 │   ├── app.manifest                        — DPI 感知設定
 │   ├── Models/
 │   │   ├── AppSettings.cs                  — 設定模型（record, immutable）
-│   │   ├── TranslationResult.cs            — 翻譯結果模型
+│   │   ├── LanguageOptions.cs              — 視窗提供的語言清單
+│   │   ├── TranslationResult.cs            — 翻譯結果與錯誤種類
 │   │   └── TranslationHistory.cs           — 歷史紀錄模型
 │   ├── Services/
 │   │   ├── ITranslationEngine.cs           — 翻譯引擎介面
-│   │   ├── GoogleTranslateEngine.cs        — Google Translate 實作
-│   │   ├── LlmTranslateEngine.cs           — Claude / OpenAI 實作
-│   │   ├── TranslationService.cs           — 引擎調度 + Polly 重試
-│   │   ├── HotkeyService.cs                — WH_KEYBOARD_LL 全局鍵盤 Hook
+│   │   ├── FreeTranslateEngine.cs          — 免費翻譯：多個服務互相備援
+│   │   ├── FallbackTranslator.cs           — 單一免費服務的介面與轉接
+│   │   ├── TextChunker.cs                  — 長文在句尾分段
+│   │   ├── HardWrapJoiner.cs               — 接回 PDF／終端機的斷行
+│   │   ├── Llm/                            — Claude / OpenAI / Gemini、模型清單、錯誤分類
+│   │   ├── TranslationService.cs           — 引擎調度、時限、AI 失敗改用免費翻譯
+│   │   ├── TranslationCache.cs             — 成功譯文的 LRU 快取
+│   │   ├── HotkeyService.cs                — WH_KEYBOARD_LL 全局鍵盤 Hook（自己的執行緒）
 │   │   ├── DoubleTapDetector.cs            — 雙擊偵測邏輯（可獨立測試）
-│   │   ├── ClipboardService.cs             — 剪貼簿讀取（10,000 字元上限）
-│   │   ├── LanguageDetector.cs             — Unicode 字元範圍語言偵測
+│   │   ├── ClipboardService.cs             — 等新內容進剪貼簿再讀
+│   │   ├── LanguageDetector.cs             — 語言判斷與翻譯方向
 │   │   ├── TtsService.cs                   — System.Speech TTS 封裝
 │   │   ├── SettingsService.cs              — JSON 設定 + DPAPI 加密
-│   │   ├── HistoryService.cs               — 翻譯歷史（最近 50 筆）
+│   │   ├── HistoryService.cs               — 翻譯歷史（最近 50 筆，加密存檔）
+│   │   ├── UpdateService.cs                — 檢查與下載新版本
+│   │   ├── AppLog.cs                       — 小型記錄檔（不含文字內容與金鑰）
 │   │   └── AutoStartService.cs             — Registry 開機自啟
 │   ├── Views/
-│   │   ├── TranslationWindow.xaml/.cs      — 主翻譯浮動視窗
+│   │   ├── TranslationWindow.xaml/.cs      — 主翻譯浮動視窗（歷史面板在 .History.cs）
 │   │   ├── SettingsWindow.xaml/.cs         — 設定視窗
+│   │   ├── UpdateNotificationWindow.xaml/.cs — 更新視窗
+│   │   ├── ErrorTexts.cs                   — 給使用者看的錯誤說明
 │   │   └── TrayIconManager.cs              — WinForms NotifyIcon 系統匣
 │   ├── Helpers/
-│   │   ├── Win32Interop.cs                 — P/Invoke 宣告（Hook, DPI）
+│   │   ├── Win32Interop.cs                 — P/Invoke 宣告
+│   │   ├── WindowPlacement.cs              — 視窗留在螢幕內、取得鍵盤焦點
+│   │   ├── UiScale.cs                      — 文字大小
+│   │   ├── SafeFile.cs                     — 一步換掉檔案，斷電不會只剩一半
 │   │   ├── ThemeHelper.cs                  — 深淺色主題偵測
 │   │   └── DataProtectionHelper.cs         — DPAPI 加密/解密
 │   ├── Themes/
@@ -127,12 +144,12 @@ DesktopTranslation/
 
 | 項目 | 措施 |
 |------|------|
-| API Key 存儲 | DPAPI 加密（ProtectedData.Protect, CurrentUser scope） |
-| Prompt Injection | 輸入截斷 5000 字 + 防禦性 system prompt + XML 標籤隔離 |
-| 剪貼簿安全 | 內容長度限制 10,000 字元 |
+| API Key 與歷史存儲 | DPAPI 加密（ProtectedData.Protect, CurrentUser scope） |
+| Prompt Injection | 防禦性 system prompt + XML 標籤隔離 |
+| 長度限制 | 剪貼簿最多讀 50,000 字，一次最多翻譯 10,000 字（視窗會說明） |
 | 錯誤訊息 | 不洩漏 API Key、系統路徑等敏感資訊 |
 | 設定驗證 | 數值 clamp + 枚舉值白名單驗證 |
-| 異常處理 | 所有 catch 加 Debug.WriteLine，不 silent swallow |
+| 異常處理 | 寫入 %APPDATA%\DesktopTranslation\log.txt（只記錯誤種類與狀態碼） |
 
 ## 視覺設計
 
@@ -140,7 +157,6 @@ DesktopTranslation/
 - **設計原則**：間（Ma）留白、簡潔、柔和、精緻、和諧
 - **強調色**：Ai-iro 藍 #4A6FA5（淺色）/ #7EB0E0（深色）
 - **深色背景**：溫暖漆黑 #1E2128（非純黑）
-- **陰影**：15% opacity, 24px blur — 柔和日式美學
 - **圓角**：視窗 12px、按鈕 6px、下拉選單 6px
 - **字體**：Segoe UI + Yu Gothic UI / Microsoft JhengHei UI
 - **動畫**：Fade In 150ms CubicOut、Fade Out 100ms
@@ -154,10 +170,10 @@ DesktopTranslation/
 
 ## 測試
 
-- **總測試數**：126
+- **總測試數**：408
 - **單元測試**：Models、Services、Helpers、DoubleTapDetector
-- **整合測試**：翻譯流程（9）、DPAPI 加密往返（18）、歷史串接（7）、安全驗證（15）
-- **Build**：0 errors, 0 warnings
+- **整合測試**：翻譯流程、DPAPI 加密往返、歷史串接、安全驗證
+- **Build**：0 errors
 
 ## 打包與安裝
 

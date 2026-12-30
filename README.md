@@ -27,8 +27,8 @@
 >
 > - 🎨 **Ai-iro 藍染色** `#4A6FA5` — 取自日本傳統藍染工藝的柔和藍
 > - 🌗 **深色 / 淺色主題** — 跟隨 Windows 系統自動切換，或手動指定
-> - ✨ **精緻細節** — 12px 圓角、15% 柔和陰影、流暢 Fade 動畫
-> - 📐 **4K 完整支援** — 自動偵測系統 DPI 縮放，高解析度不模糊
+> - ✨ **精緻細節** — 圓角、柔和配色、流暢 Fade 動畫
+> - 📐 **4K 完整支援** — 自動偵測系統 DPI 縮放，高解析度不模糊；Ctrl + 滾輪調整文字大小
 
 ---
 
@@ -37,14 +37,15 @@
 | | 功能 | 說明 |
 |---|---|---|
 | ⌨️ | **雙擊 Ctrl+C 即時翻譯** | 400ms 內連按兩次 Ctrl+C，翻譯結果立即浮現 |
-| 🌐 | **多翻譯引擎** | Google Translate（免費，限流時自動切換 Microsoft / Bing 備援）+ Claude + OpenAI + Gemini |
+| 🌐 | **多翻譯引擎** | 免費翻譯（先用 Microsoft，太慢或失敗就換 Google / Bing / Yandex）+ Claude + OpenAI + Gemini |
+| 🛟 | **AI 出錯也有譯文** | 額度用完、連不上或金鑰失效時自動改用免費翻譯，並說明原因 |
 | 🎨 | **日式極簡 UI** | 藍染色 Ai-iro 主題，深色 / 淺色自動切換 |
 | 🔄 | **語言互換** | ⇄ 一鍵將翻譯結果反向翻譯 |
-| 📋 | **翻譯歷史** | 保存最近 50 筆翻譯，隨時回顧 |
-| 🔊 | **TTS 朗讀** | 原文、譯文皆可語音朗讀 |
-| 🔒 | **安全加密** | DPAPI 加密存儲 API Key，絕不明文保存 |
+| 📋 | **翻譯歷史** | 最近 50 筆加密存在本機，重新開機也還在，可一鍵清空 |
+| 🔊 | **TTS 朗讀** | 原文、譯文皆可語音朗讀（使用 Windows 已安裝的語音） |
+| 🔒 | **安全加密** | DPAPI 加密存儲 API Key 與翻譯歷史，絕不明文保存 |
 | 📐 | **4K DPI 縮放** | 完整支援高解析度螢幕與系統縮放 |
-| 🧠 | **自動語言偵測** | Unicode 字元範圍分析，智慧判斷來源語言 |
+| 🧠 | **自動語言偵測** | 在本機依文字與用字判斷，分得出繁中、簡中、日文漢字與中英夾雜 |
 | 📌 | **視窗置頂** | 圖釘按鈕控制常駐最上層 |
 | 🔄 | **應用程式內更新** | 自動偵測新版本，一鍵下載安裝，免重新下載安裝檔 |
 
@@ -64,6 +65,8 @@
 
 在任何應用程式中選取文字，**快速按兩下 Ctrl+C**，翻譯視窗即刻彈出！
 
+以系統管理員身分執行的程式例外：Windows 不讓一般程式看到那裡的按鍵。請先複製，再點系統匣圖示，把文字貼進視窗。
+
 ---
 
 ## 💻 系統需求
@@ -82,19 +85,24 @@
 | 操作 | 說明 |
 |---|---|
 | `Ctrl+C` `Ctrl+C` | 在 400ms 內連按兩次，觸發翻譯 |
-| 編輯左欄 | 修改原文後 500ms 自動重新翻譯 |
+| 編輯左欄 | 停下來 0.5 秒（AI 翻譯 1 秒）後自動重新翻譯 |
 | ⇄ 按鈕 | 語言互換，將譯文移至輸入區反向翻譯 |
 | 📌 按鈕 | 切換視窗置頂 |
 | 🔊 按鈕 | 朗讀原文或譯文 |
-| 📋 按鈕 | 一鍵複製翻譯結果 |
-| 系統匣左鍵 | 顯示 / 隱藏翻譯視窗 |
+| 📋 按鈕，或沒有選取文字時按 `Ctrl+C` | 複製譯文 |
+| `Esc` | 收起視窗 |
+| `F5` | 重新翻譯 |
+| `Ctrl+L` | 語言互換 |
+| `Alt+G` / `Alt+L` | 切換免費翻譯 / AI 翻譯 |
+| `Ctrl` + 滾輪，`Ctrl+0` | 調整文字大小，恢復原本大小 |
+| 系統匣左鍵 | 顯示 / 隱藏翻譯視窗（沒有置頂時是叫到最前面） |
 | 系統匣右鍵 | 開啟選單（設定、引擎切換、檢查更新、關於等） |
 
 ### 翻譯方向
 
 - **非中文** → 自動翻譯為 **繁體中文**
-- **中文** → 自動翻譯為 **English**
-- 也可透過下拉選單手動指定語言
+- **中文** → 自動翻譯為你上次為中文選的語言（一開始是 **English**）
+- 也可透過下拉選單為眼前這段文字指定語言
 
 ---
 
@@ -102,18 +110,28 @@
 
 | 設定項目 | 說明 | 預設值 |
 |---|---|---|
-| 翻譯引擎 | Google Translate / LLM | Google |
-| LLM Provider | Claude / OpenAI / Gemini | Claude |
-| API Key | 各 Provider 分別保存的 API Key（DPAPI 加密存儲） | — |
-| Model | 下拉選擇或自訂模型 ID | 各家預設（Haiku 4.5 / gpt-5.4-nano / gemini-2.5-flash） |
+| 翻譯引擎 | 免費翻譯 / AI 翻譯 | 免費翻譯 |
+| AI 服務 | Claude / OpenAI / Gemini | Claude |
+| API Key | 各服務分別保存的 API Key（DPAPI 加密存儲） | — |
+| 模型 | 下拉選擇或自訂模型 ID | 各家預設（claude-haiku-5-5 / gpt-6-luna / gemini-3.5-flash-lite） |
 | Base URL | 自訂 OpenAI 相容端點（OpenRouter、Groq、Ollama 等） | 官方端點 |
-| 進階參數 | Temperature、Max Tokens（折疊區） | 0.3 / 2048 |
-| 測試連線 | 用目前設定實際打一次 API，確認 Key 與模型可用 | — |
-| 雙擊間隔 | 觸發翻譯的 Ctrl+C 間隔閾值 | 400ms |
-| TTS 語速 | 文字轉語音的朗讀速度 | 預設 |
+| 進階設定 | Temperature（只用在 OpenAI 的自訂模型或自訂 Base URL）、譯文長度上限 | 模型預設 / 2048 |
+| 連線測試 | 用目前設定實際打一次 API，確認 Key 與模型可用 | — |
+| 雙擊間隔 | 兩下 Ctrl+C 最多隔多久 | 400ms |
+| 朗讀速度 | 文字轉語音的朗讀速度 | 1.0 |
 | 主題 | 跟隨系統 / 淺色 / 深色 | 跟隨系統 |
 | 開機自啟動 | 開機時自動啟動 | 關閉 |
-| 自動檢查更新 | 啟動時自動檢查新版本（每 24 小時） | 開啟 |
+| 自動檢查更新 | 每 24 小時檢查一次新版本 | 開啟 |
+
+### 用 Claude 訂閱附的 API 額度
+
+Claude 的 Max、Ultra、Team 方案每個月附有 API 額度，可以直接用在這個工具：
+
+1. 在瀏覽器開啟 claude.ai 的 **Settings → Billing → API credits**，按 **Link organization** 綁定一個 Console 組織。
+2. 到 [platform.claude.com](https://platform.claude.com/keys/api-keys) 建立 API Key。
+3. 貼到本工具的 **設定 → AI 翻譯設定 → API Key**，按「連線測試」確認後儲存。
+
+細節與限制見[官方說明](https://support.claude.com/en/articles/17154008-monthly-api-credits-for-max-ultra-and-team-plans)。
 
 ---
 
@@ -156,8 +174,8 @@
   ┌─────────────┐     ┌──────────────┐     ┌──────────────────┐
   │  Keyboard   │────▶│  Clipboard   │────▶│    Language       │
   │  Hook       │     │  Service     │     │    Detector       │
-  │  (Win32     │     │              │     │    (Unicode       │
-  │   LL Hook)  │     │  讀取剪貼簿  │     │     分析)         │
+  │  (Win32     │     │  等新內容    │     │    (本機判斷      │
+  │   LL Hook)  │     │  進剪貼簿    │     │     語言與方向)   │
   └─────────────┘     └──────────────┘     └────────┬─────────┘
                                                      │
                               ┌───────────────────────┘
@@ -165,15 +183,15 @@
                     ┌──────────────────┐
                     │  Translation     │
                     │  Service         │
-                    │  (Polly 重試)    │
+                    │  (快取＋時限)    │
                     └────────┬─────────┘
                              │
               ┌──────────────┼──────────────┐
               ▼              ▼              ▼
      ┌──────────────┐ ┌──────────┐ ┌──────────┐ ┌──────────┐
-     │   Google     │ │  Claude  │ │  OpenAI  │ │  Gemini  │
-     │   Translate  │ │  API     │ │  API     │ │  API     │
-     │ (免費+備援鏈)│ │          │ │          │ │          │
+     │   免費翻譯   │ │  Claude  │ │  OpenAI  │ │  Gemini  │
+     │  (備援鏈)    │ │  API     │ │  API     │ │  API     │
+     │              │ │          │ │          │ │          │
      └──────┬───────┘ └────┬─────┘ └────┬─────┘ └────┬─────┘
             └──────────────┼────────────┴────────────┘
                            ▼
@@ -183,16 +201,18 @@
               └──────────────────────┘
 ```
 
+AI 翻譯失敗（額度用完、連不上、拒絕翻譯）時，`Translation Service` 會改走免費翻譯，視窗底下寫明原因。
+
 ### 技術棧
 
 | 層級 | 技術 | 說明 |
 |---|---|---|
 | **UI** | WPF + XAML | 日式主題 ResourceDictionary、DPI 自適應 |
-| **翻譯 — 免費** | [GTranslate](https://www.nuget.org/packages/GTranslate) | Google Translate 非官方封裝，無需 API Key；被限流時依序改走 Google RPC / Microsoft / Bing / Yandex |
-| **翻譯 — AI** | [Claudia](https://www.nuget.org/packages/Claudia) / [OpenAI](https://www.nuget.org/packages/OpenAI) / Gemini REST | Claude & GPT 官方 SDK；Gemini 直接呼叫 REST（無官方 .NET SDK） |
-| **韌性** | [Polly](https://www.nuget.org/packages/Polly) | 總逾時 20s，網路／逾時錯誤重試 1 次，429／401 不重試；成功結果有 LRU 快取 |
-| **語音** | System.Speech | Windows SAPI TTS，內建中英語音 |
-| **安全** | System.Security.Cryptography | DPAPI 加密 API Key（CurrentUser scope） |
+| **翻譯 — 免費** | [GTranslate](https://www.nuget.org/packages/GTranslate) | 免費翻譯服務的非官方封裝，無需 API Key；依序 Microsoft / Google / Google RPC / Bing / Yandex，1.5 秒沒回應就加問下一個 |
+| **翻譯 — AI** | [Anthropic](https://www.nuget.org/packages/Anthropic) / [OpenAI](https://www.nuget.org/packages/OpenAI) / Gemini REST | Claude（串流顯示）與 OpenAI 用官方 SDK；Gemini 直接呼叫 REST |
+| **韌性** | [Polly](https://www.nuget.org/packages/Polly) | 免費翻譯總時限 20 秒、暫時性錯誤重試 1 次；AI 的時限隨字數增加，失敗改用免費翻譯；成功結果有 LRU 快取 |
+| **語音** | System.Speech | Windows SAPI TTS，用系統已安裝的語音 |
+| **安全** | System.Security.Cryptography | DPAPI 加密 API Key 與翻譯歷史（CurrentUser scope） |
 | **系統整合** | Win32 P/Invoke | 低階鍵盤 Hook、DPI 偵測、Registry 自啟 |
 | **自動更新** | GitHub Releases API | 版本偵測 + 下載驗證 + 靜默安裝（3 次重試） |
 | **打包** | Inno Setup 6 | 安裝精靈 + 自動下載 .NET Runtime |
@@ -201,15 +221,15 @@
 ### 測試覆蓋
 
 ```
-294 tests — 0 failures
+408 tests — 0 failures
 
-  單元測試        239 ┃█████████████████████████████████████░░░░░░░░░
-  整合測試         55 ┃█████████░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░
+  單元測試        355 ┃████████████████████████████████████████░░░░░░
+  整合測試         53 ┃██████░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░
 
-  翻譯流程 (9)  ·  DPAPI 加密 (18)  ·  歷史紀錄 (7)  ·  安全驗證 (21)
-  翻譯管線 (27) ·  Google 備援 (11) ·  快取 (8)      ·  LLM (56)
-  語言偵測 (25) ·  設定 (18)        ·  更新系統 (47) ·  DoubleTap (7)
-  URL 驗證 (11) ·  版本比較 (29)    ·  UI 工具 (9)   ·  其他 (24)
+  翻譯流程 (9)  ·  翻譯管線 (37)  ·  免費翻譯 (18)  ·  AI 翻譯 (74)
+  語言偵測 (59) ·  長文與斷行 (13) ·  快取 (8)       ·  設定 (54)
+  歷史紀錄 (31) ·  安全驗證 (19)  ·  更新系統 (47)  ·  雙擊偵測 (9)
+  視窗與主題 (30)
 ```
 
 ---
@@ -258,7 +278,7 @@ DesktopTranslation/
 │   ├── Helpers/          # Win32 互操作、主題偵測、加密工具
 │   ├── Themes/           # 日式淺色 / 深色主題 XAML
 │   └── Assets/           # 圖示資源
-├── tests/                # 294 項單元測試 & 整合測試
+├── tests/                # 408 項單元測試 & 整合測試
 ├── installer/            # Inno Setup 安裝腳本
 ├── docs/                 # 設計規格文件
 └── website/              # 官方網站
