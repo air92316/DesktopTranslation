@@ -1,10 +1,19 @@
+using System.ComponentModel;
+using System.Runtime.InteropServices;
 using System.Windows;
+using System.Windows.Documents;
 using System.Windows.Input;
+using System.Windows.Markup;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Threading;
+using DesktopTranslation.Helpers;
 using DesktopTranslation.Models;
 using DesktopTranslation.Services;
+using DesktopTranslation.Services.Llm;
+using ComboBox = System.Windows.Controls.ComboBox;
+using ComboBoxItem = System.Windows.Controls.ComboBoxItem;
+using TextBox = System.Windows.Controls.TextBox;
 
 namespace DesktopTranslation.Views;
 
@@ -18,55 +27,45 @@ public enum ResultPaneState
 
 public partial class TranslationWindow : Window
 {
+    private const double DefaultWidth = 720;
+    private const double DefaultHeight = 400;
+    private const double SmallestWidth = 520;
+    private const double SmallestHeight = 280;
+
+    private static readonly TimeSpan TypingPause = TimeSpan.FromMilliseconds(500);
+
+    /// <summary>Every request to an LLM costs credits, so it waits longer for the sentence to be finished.</summary>
+    private static readonly TimeSpan TypingPauseLlm = TimeSpan.FromMilliseconds(1000);
+
+    /// <summary>An input method that has been silent for this long must have ended without telling us.</summary>
+    private static readonly TimeSpan CompositionTimeout = TimeSpan.FromSeconds(5);
+
+    /// <summary>Most free translations are back sooner, and the loading animation would only flicker.</summary>
+    private static readonly TimeSpan LoadingDelay = TimeSpan.FromMilliseconds(250);
+    private static readonly TimeSpan ProgressInterval = TimeSpan.FromMilliseconds(60);
+
     private readonly TranslationService _translationService;
     private readonly TtsService _ttsService;
     private readonly HistoryService _historyService;
     private readonly SettingsService _settingsService;
-    private readonly DispatcherTimer _debounceTimer;
-    private readonly object _translationCtsLock = new();
+    private readonly DispatcherTimer _typingTimer;
 
-    private string _currentSourceText = "";
-    private string _currentTargetLanguage = "zh-TW";
-    private string _currentSourceLanguage = "";
-    private bool _historyExpanded;
-    private bool _suppressLanguageChangeEvent;
-    private CancellationTokenSource? _translationCts;
+    /// <summary>The text that the shown or running translation belongs to.</summary>
+    private string _translatedSource = "";
+    private string _sourceLanguage = LanguageDetector.UnknownCode;
+    private string _targetLanguage = "zh-TW";
 
-    // Language options: (code, display name)
-    private static readonly (string Code, string Name)[] SourceLanguages =
-    [
-        ("auto", "自動偵測"),
-        ("en", "English"),
-        ("zh-TW", "繁體中文"),
-        ("zh-CN", "簡體中文"),
-        ("ja", "日本語"),
-        ("ko", "한국어"),
-        ("fr", "Français"),
-        ("de", "Deutsch"),
-        ("es", "Español"),
-        ("pt", "Português"),
-        ("ru", "Русский"),
-        ("th", "ไทย"),
-        ("vi", "Tiếng Việt"),
-        ("ar", "العربية"),
-    ];
+    /// <summary>The target language the user picked for the current text; null while we choose it.</summary>
+    private string? _pickedTarget;
 
-    private static readonly (string Code, string Name)[] TargetLanguages =
-    [
-        ("zh-TW", "繁體中文"),
-        ("en", "English"),
-        ("zh-CN", "簡體中文"),
-        ("ja", "日本語"),
-        ("ko", "한국어"),
-        ("fr", "Français"),
-        ("de", "Deutsch"),
-        ("es", "Español"),
-        ("pt", "Português"),
-        ("ru", "Русский"),
-        ("th", "ไทย"),
-        ("vi", "Tiếng Việt"),
-        ("ar", "العربية"),
-    ];
+    private CancellationTokenSource? _request;
+    private bool _wasInterrupted;
+    private ResultPaneState _resultState = ResultPaneState.Idle;
+    private string _llmName = "";
+    private double _uiScale = 1.0;
+    private long? _compositionUpdatedAt;
+    private bool _isUpdatingControls;
+    private bool _isHiding;
 
     public TranslationWindow(
         TranslationService translationService,
@@ -81,430 +80,212 @@ public partial class TranslationWindow : Window
         _historyService = historyService;
         _settingsService = settingsService;
 
-        _debounceTimer = new DispatcherTimer
-        {
-            Interval = TimeSpan.FromMilliseconds(500)
-        };
-        _debounceTimer.Tick += DebounceTimer_Tick;
+        _typingTimer = new DispatcherTimer { Interval = TypingPause };
+        _typingTimer.Tick += TypingTimer_Tick;
 
         InitLanguageComboBoxes();
         RegisterKeyboardShortcuts();
-        Loaded += OnLoaded;
-        SizeChanged += OnSizeChanged;
+        FollowInputMethod();
+        MainBorder.SizeChanged += (_, _) =>
+            ClipGeometry.Rect = new Rect(0, 0, MainBorder.ActualWidth, MainBorder.ActualHeight);
+
+        var settings = _settingsService.Load();
+        ApplyUiScale(UiScale.Resolve(settings.UiScale));
+        RestorePosition(settings);
+        RefreshEngines();
+        UpdateHistoryLabel();
     }
+
+    /// <summary>True when Ctrl+C would copy part of a text instead of the whole translation.</summary>
+    public bool HasSelection => Keyboard.FocusedElement is TextBox { SelectionLength: > 0 };
 
     private void RegisterKeyboardShortcuts()
     {
-        // Ctrl+L: Swap languages
-        InputBindings.Add(new KeyBinding(
-            new Helpers.RelayCommand(_ => SwapLanguages_Click(this, new RoutedEventArgs())),
-            new KeyGesture(Key.L, ModifierKeys.Control)));
+        void Add(Key key, ModifierKeys modifiers, Action action) =>
+            InputBindings.Add(new KeyBinding(new RelayCommand(_ => action()), new KeyGesture(key, modifiers)));
 
-        // Ctrl+Shift+Insert: Copy translation result
-        // Uses Insert rather than C to avoid VK_C triggering HotkeyService double-copy hook,
-        // which checks only VK_C + _ctrlPressed without inspecting Shift/Alt modifiers.
-        InputBindings.Add(new KeyBinding(
-            new Helpers.RelayCommand(_ => CopyResult_Click(this, new RoutedEventArgs())),
-            new KeyGesture(Key.Insert, ModifierKeys.Control | ModifierKeys.Shift)));
-
-        // F5: Retry translation
-        InputBindings.Add(new KeyBinding(
-            new Helpers.RelayCommand(_ => Retry_Click(this, new RoutedEventArgs())),
-            new KeyGesture(Key.F5)));
-
-        // Alt+G: Switch to Google engine
-        InputBindings.Add(new KeyBinding(
-            new Helpers.RelayCommand(_ => EngineGoogle_Click(this, new RoutedEventArgs())),
-            new KeyGesture(Key.G, ModifierKeys.Alt)));
-
-        // Alt+L: Switch to LLM engine
-        InputBindings.Add(new KeyBinding(
-            new Helpers.RelayCommand(_ => EngineLlm_Click(this, new RoutedEventArgs())),
-            new KeyGesture(Key.L, ModifierKeys.Alt)));
+        Add(Key.L, ModifierKeys.Control, SwapLanguages);
+        // Insert rather than C: anything with VK_C would count as a tap for HotkeyService.
+        Add(Key.Insert, ModifierKeys.Control | ModifierKeys.Shift, CopyResult);
+        Add(Key.F5, ModifierKeys.None, Retry);
+        Add(Key.G, ModifierKeys.Alt, () => SwitchEngine(TranslationService.FreeEngineKey));
+        Add(Key.L, ModifierKeys.Alt, () => SwitchEngine(TranslationService.LlmEngineKey));
     }
 
-    private void InitLanguageComboBoxes()
+    protected override void OnPreviewKeyDown(System.Windows.Input.KeyEventArgs e)
     {
-        _suppressLanguageChangeEvent = true;
-
-        SourceLanguageCombo.Items.Clear();
-        foreach (var (code, name) in SourceLanguages)
-            SourceLanguageCombo.Items.Add(new System.Windows.Controls.ComboBoxItem
-            {
-                Content = name,
-                Tag = code
-            });
-        SourceLanguageCombo.SelectedIndex = 0; // auto
-
-        TargetLanguageCombo.Items.Clear();
-        foreach (var (code, name) in TargetLanguages)
-            TargetLanguageCombo.Items.Add(new System.Windows.Controls.ComboBoxItem
-            {
-                Content = name,
-                Tag = code
-            });
-        TargetLanguageCombo.SelectedIndex = 0; // zh-TW
-
-        _suppressLanguageChangeEvent = false;
-    }
-
-    private void SetSourceLanguageCombo(string code)
-    {
-        _suppressLanguageChangeEvent = true;
-        for (int i = 0; i < SourceLanguageCombo.Items.Count; i++)
+        var isCtrl = Keyboard.Modifiers == ModifierKeys.Control;
+        switch (e.Key)
         {
-            if (SourceLanguageCombo.Items[i] is System.Windows.Controls.ComboBoxItem item
-                && (string)item.Tag == code)
-            {
-                SourceLanguageCombo.SelectedIndex = i;
+            case Key.Escape when !SourceLanguageCombo.IsDropDownOpen && !TargetLanguageCombo.IsDropDownOpen:
+                HideWindow();
                 break;
-            }
-        }
-        _suppressLanguageChangeEvent = false;
-    }
-
-    private void SetTargetLanguageCombo(string code)
-    {
-        _suppressLanguageChangeEvent = true;
-        for (int i = 0; i < TargetLanguageCombo.Items.Count; i++)
-        {
-            if (TargetLanguageCombo.Items[i] is System.Windows.Controls.ComboBoxItem item
-                && (string)item.Tag == code)
-            {
-                TargetLanguageCombo.SelectedIndex = i;
+            // A repeated key is still held down from the copy that opened this window, and not meant for us.
+            case Key.C when isCtrl && !HasSelection && !e.IsRepeat:
+                CopyResult();
                 break;
-            }
+            case Key.OemPlus or Key.Add when isCtrl:
+                ChangeUiScale(_uiScale + UiScale.Step);
+                break;
+            case Key.OemMinus or Key.Subtract when isCtrl:
+                ChangeUiScale(_uiScale - UiScale.Step);
+                break;
+            case Key.D0 or Key.NumPad0 when isCtrl:
+                ResetUiScale();
+                break;
+            default:
+                base.OnPreviewKeyDown(e);
+                return;
         }
-        _suppressLanguageChangeEvent = false;
+        e.Handled = true;
     }
 
-    private string GetSelectedSourceCode() =>
-        SourceLanguageCombo.SelectedItem is System.Windows.Controls.ComboBoxItem item
-            ? (string)item.Tag : "auto";
-
-    private string GetSelectedTargetCode() =>
-        TargetLanguageCombo.SelectedItem is System.Windows.Controls.ComboBoxItem item
-            ? (string)item.Tag : "zh-TW";
-
-    private bool _llmAvailable;
-    private bool _dpiApplied;
-
-    private void OnLoaded(object sender, RoutedEventArgs e)
+    protected override void OnPreviewMouseWheel(MouseWheelEventArgs e)
     {
-        if (!_dpiApplied)
+        if (Keyboard.Modifiers != ModifierKeys.Control)
         {
-            ApplyDpiScaling();
-            _dpiApplied = true;
+            base.OnPreviewMouseWheel(e);
+            return;
         }
-        var settings = _settingsService.Load();
-        RestorePosition(settings);
-        _llmAvailable = HasLlmApiKey(settings);
-        UpdateEngineButtons(settings.Engine);
+        ChangeUiScale(_uiScale + Math.Sign(e.Delta) * UiScale.Step);
+        e.Handled = true;
     }
 
-    private double _dpiScale = 1.0;
+    // ── Showing and hiding ───────────────────────────────────────────
 
-    private void ApplyDpiScaling()
+    /// <summary>Translates text that was copied in another program.</summary>
+    public void ShowWithTranslation(string text)
     {
-        _dpiScale = Helpers.Win32Interop.GetSystemDpiScale();
-        if (_dpiScale > 1.05)
+        StartOver();
+        SetInputText(text);
+        ShowInFront();
+        _ = TranslateAsync();
+    }
+
+    /// <summary>For the tray icon. A window that is not on top may be covered, and then the user is looking for it.</summary>
+    public void ToggleVisibility()
+    {
+        if (IsVisible && !_isHiding && Topmost && WindowState != WindowState.Minimized)
+            HideWindow();
+        else
+            ShowInFront();
+    }
+
+    public void ShowInFront()
+    {
+        var isAppearing = !IsVisible || _isHiding;
+        _isHiding = false;
+
+        // Win+D and Win+Down minimize this window although it has no button for that, and none in the taskbar either.
+        if (WindowState == WindowState.Minimized)
         {
-            MainBorder.LayoutTransform = new ScaleTransform(_dpiScale, _dpiScale);
-            MinWidth = 520 * _dpiScale;
-            MinHeight = 280 * _dpiScale;
+            Show(); // first: a hidden window ignores the next line
+            WindowState = WindowState.Normal;
         }
-    }
-
-    // Same rule App uses to decide whether the LLM engine gets registered (per-provider key first, legacy key as fallback).
-    private static bool HasLlmApiKey(AppSettings settings) =>
-        !string.IsNullOrEmpty(SettingsService.GetEffectiveApiKey(settings, settings.LlmProvider));
-
-    public void RefreshLlmAvailability()
-    {
-        var settings = _settingsService.Load();
-        _llmAvailable = HasLlmApiKey(settings);
-        UpdateEngineButtons(_translationService.CurrentEngineName);
-    }
-
-    private void OnSizeChanged(object sender, SizeChangedEventArgs e)
-    {
-        ClipGeometry.Rect = new Rect(0, 0, MainBorder.ActualWidth, MainBorder.ActualHeight);
-    }
-
-    public void ShowWithTranslation(string text, string targetLanguage)
-    {
-        _currentSourceText = text;
-        _currentTargetLanguage = targetLanguage;
-
-        InputTextBox.Text = text;
-
-        // Set source to "auto" and target to detected language
-        SetSourceLanguageCombo("auto");
-        SetTargetLanguageCombo(targetLanguage);
-
+        WindowPlacement.KeepOnScreen(this);
         Show();
-        Activate();
+        WindowPlacement.TakeFocus(this);
+        if (isAppearing)
+            ((Storyboard)FindResource("FadeInStoryboard")).Begin(this);
 
-        try
+        // Once the text is laid out: ready for typing, but showing its beginning.
+        Dispatcher.BeginInvoke(DispatcherPriority.Input, () =>
         {
-            var fadeIn = (Storyboard)FindResource("FadeInStoryboard");
-            fadeIn.Begin(this);
-        }
-        catch { /* animation not critical */ }
+            InputTextBox.Focus();
+            InputTextBox.CaretIndex = InputTextBox.Text.Length;
+            InputTextBox.ScrollToHome();
+        });
 
-        // Focus input after layout settles so caret lands in the textbox for immediate editing
-        Dispatcher.BeginInvoke(
-            new Action(() =>
-            {
-                InputTextBox.Focus();
-                InputTextBox.CaretIndex = InputTextBox.Text.Length;
-            }),
-            System.Windows.Threading.DispatcherPriority.Input);
-
-        _ = TranslateAsync(text, targetLanguage);
+        if (_wasInterrupted)
+            _ = TranslateAsync();
     }
 
-    private async Task TranslateAsync(string text, string targetLanguage)
+    public void HideWindow()
     {
-        var requestCts = StartTranslationRequest();
-        var requestToken = requestCts.Token;
-        var selectedSourceCode = GetSelectedSourceCode();
-        var resultPaneState = ResultPaneState.Loading;
-        var shouldAnimateResult = false;
-        _currentSourceLanguage = selectedSourceCode == "auto" ? "" : selectedSourceCode;
+        if (!IsVisible || _isHiding)
+            return;
+        _isHiding = true;
 
-        TranslationTextBox.Text = "";
-        ClearErrorDisplay();
-        SetResultPaneState(ResultPaneState.Loading);
+        // Nobody is watching any more. A translation that was still to come starts again if the window comes back.
+        _wasInterrupted = _request is not null || _typingTimer.IsEnabled;
+        CancelRequest();
+        _typingTimer.Stop();
+        _ttsService.Stop();
 
-        try
-        {
-            var result = await _translationService.TranslateAsync(text, targetLanguage, requestToken);
-            requestToken.ThrowIfCancellationRequested();
-
-            if (result.IsSuccess)
-            {
-                TranslationTextBox.Text = result.TranslatedText;
-                resultPaneState = ResultPaneState.Success;
-                shouldAnimateResult = true;
-
-                // Use local detector for display (Google's DetectedSourceLanguage is unreliable)
-                var localDetected = LanguageDetector.DetectSourceLanguage(text);
-                _currentSourceLanguage = localDetected != "unknown" ? localDetected : result.DetectedSourceLanguage;
-
-                // Update source combo to show detected language (if auto mode)
-                if (GetSelectedSourceCode() == "auto")
-                {
-                    var langName = GetLanguageName(_currentSourceLanguage);
-                    if (SourceLanguageCombo.Items[0] is System.Windows.Controls.ComboBoxItem autoItem)
-                    {
-                        autoItem.Content = $"自動偵測 ({langName})";
-                    }
-                }
-
-                _historyService.Add(new TranslationHistoryEntry(
-                    text, result.TranslatedText,
-                    result.DetectedSourceLanguage, targetLanguage,
-                    _translationService.CurrentEngineName,
-                    DateTime.UtcNow));
-                UpdateHistoryLabel();
-                if (_historyExpanded)
-                    RefreshHistoryList();
-            }
-            else
-            {
-                ShowError(result.ErrorKind);
-                resultPaneState = ResultPaneState.Error;
-            }
-        }
-        catch (OperationCanceledException) when (requestToken.IsCancellationRequested)
-        {
-            // A newer translation request superseded this one.
-            resultPaneState = ResultPaneState.Idle;
-        }
-        catch (Exception)
-        {
-            ShowError(ErrorKind.Unknown);
-            resultPaneState = ResultPaneState.Error;
-        }
-        finally
-        {
-            if (CompleteTranslationRequest(requestCts))
-            {
-                SetResultPaneState(resultPaneState);
-                if (shouldAnimateResult && resultPaneState == ResultPaneState.Success)
-                {
-                    var resultFadeIn = (Storyboard)FindResource("ResultFadeInStoryboard");
-                    resultFadeIn.Begin(this);
-                }
-                requestCts.Dispose();
-            }
-        }
+        SavePosition();
+        ((Storyboard)FindResource("FadeOutStoryboard")).Begin(this);
     }
 
-    private CancellationTokenSource StartTranslationRequest()
+    private void FadeOut_Completed(object sender, EventArgs e)
     {
-        var currentRequest = new CancellationTokenSource();
-        CancellationTokenSource? previousRequest;
+        if (!_isHiding)
+            return; // called back while it was fading out
+        _isHiding = false;
+        Hide();
+    }
 
-        lock (_translationCtsLock)
+    private void RestorePosition(AppSettings settings)
+    {
+        // A size the user chose is kept as it is; the default one is meant for text of normal size.
+        var isDefaultSize = Math.Abs(settings.WindowWidth - DefaultWidth) < 1
+            && Math.Abs(settings.WindowHeight - DefaultHeight) < 1;
+        var factor = isDefaultSize ? _uiScale : 1.0;
+
+        Left = settings.WindowX;
+        Top = settings.WindowY;
+        Width = settings.WindowWidth * factor;
+        Height = settings.WindowHeight * factor;
+        Topmost = settings.AlwaysOnTop;
+        UpdatePinVisual();
+    }
+
+    private void SavePosition()
+    {
+        // A minimized or maximized window remembers what it goes back to.
+        var bounds = WindowState == WindowState.Normal ? new Rect(Left, Top, Width, Height) : RestoreBounds;
+        _settingsService.Remember(settings => settings with
         {
-            previousRequest = _translationCts;
-            _translationCts = currentRequest;
-        }
-
-        previousRequest?.Cancel();
-        previousRequest?.Dispose();
-
-        return currentRequest;
+            WindowX = bounds.X,
+            WindowY = bounds.Y,
+            WindowWidth = bounds.Width,
+            WindowHeight = bounds.Height,
+            AlwaysOnTop = Topmost
+        });
     }
 
-    private bool CompleteTranslationRequest(CancellationTokenSource requestCts)
+    private void ApplyUiScale(double scale)
     {
-        lock (_translationCtsLock)
-        {
-            if (!ReferenceEquals(_translationCts, requestCts))
-                return false;
-
-            _translationCts = null;
-            return true;
-        }
+        _uiScale = scale;
+        MainBorder.LayoutTransform = new ScaleTransform(scale, scale);
+        MinWidth = SmallestWidth * scale;
+        MinHeight = SmallestHeight * scale;
     }
 
-    private void CancelTranslationRequest()
+    private void ChangeUiScale(double scale)
     {
-        CancellationTokenSource? requestToCancel;
-
-        lock (_translationCtsLock)
-        {
-            requestToCancel = _translationCts;
-            _translationCts = null;
-        }
-
-        requestToCancel?.Cancel();
-        requestToCancel?.Dispose();
+        scale = Math.Clamp(Math.Round(scale, 1), UiScale.Min, UiScale.Max);
+        ApplyUiScale(scale);
+        _settingsService.Remember(settings => settings with { UiScale = scale });
+        ShowNote($"文字大小 {scale * 100:0}%，按 Ctrl+0 恢復原本大小");
     }
 
-    private Storyboard? _shimmerStoryboard;
-
-    private void SetResultPaneState(ResultPaneState state)
+    private void ResetUiScale()
     {
-        ShimmerPanel.Visibility = state == ResultPaneState.Loading
-            ? Visibility.Visible
-            : Visibility.Collapsed;
-        ErrorPanel.Visibility = state == ResultPaneState.Error
-            ? Visibility.Visible
-            : Visibility.Collapsed;
-        TranslationTextBox.Visibility = state == ResultPaneState.Success
-            ? Visibility.Visible
-            : Visibility.Collapsed;
-
-        try
-        {
-            if (state == ResultPaneState.Loading)
-            {
-                // Use Begin() without containingObject to avoid NameScope lookup issues
-                _shimmerStoryboard ??= (Storyboard)FindResource("ShimmerStoryboard");
-                _shimmerStoryboard.Begin(ShimmerPanel, true);
-            }
-            else
-            {
-                _shimmerStoryboard?.Stop(ShimmerPanel);
-                _shimmerStoryboard = null;
-            }
-        }
-        catch
-        {
-            // Don't let shimmer animation failure block translation
-        }
+        ApplyUiScale(UiScale.Resolve(0));
+        _settingsService.Remember(settings => settings with { UiScale = 0 });
+        ShowNote("文字已恢復原本大小");
     }
 
-    private void ShowError(ErrorKind errorKind, string? customMessage = null)
-    {
-        var normalizedErrorKind = errorKind == ErrorKind.None ? ErrorKind.Unknown : errorKind;
-        ErrorText.Text = customMessage ?? GetErrorMessage(normalizedErrorKind);
-        OpenSettingsActionText.Visibility = normalizedErrorKind == ErrorKind.ApiKey
-            ? Visibility.Visible
-            : Visibility.Collapsed;
-    }
-
-    private void ClearErrorDisplay()
-    {
-        ErrorText.Text = "";
-        OpenSettingsActionText.Visibility = Visibility.Collapsed;
-    }
-
-    private static string GetErrorMessage(ErrorKind errorKind) => errorKind switch
-    {
-        ErrorKind.Network => "網路連線失敗，請檢查網路設定",
-        ErrorKind.ApiKey => "API 金鑰無效，請重新設定",
-        ErrorKind.RateLimit => "請求過於頻繁或額度已用盡，請稍後再試",
-        ErrorKind.Timeout => "翻譯逾時，請重試",
-        _ => "翻譯失敗，請重試"
-    };
-
-    // Title bar drag
     private void TitleBar_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
-        if (e.ClickCount == 1)
+        // Windows maximizes a window that is dragged to the top of the screen. DragMove does nothing then,
+        // and there is no button to undo it, so the title bar has to.
+        if (WindowState == WindowState.Maximized)
+            WindowState = WindowState.Normal;
+        else if (e.ClickCount == 1)
             DragMove();
     }
 
-    // Engine switch
-    private void EngineGoogle_Click(object sender, RoutedEventArgs e)
-    {
-        _translationService.SetEngine("google");
-        UpdateEngineButtons("google");
-        if (!string.IsNullOrEmpty(_currentSourceText))
-            _ = TranslateAsync(_currentSourceText, _currentTargetLanguage);
-    }
-
-    private void EngineLlm_Click(object sender, RoutedEventArgs e)
-    {
-        if (!_llmAvailable)
-        {
-            // BtnLlm 本身 disabled 時點不到，但 Alt+L InputBinding 會繞過 button IsEnabled。
-            // 改用 ErrorPanel in-panel 提示（Round 7 狀態機 + 開啟設定連結），取代 MessageBox。
-            ShowError(
-                ErrorKind.ApiKey,
-                "LLM 需先設定 API Key 才能使用");
-            SetResultPaneState(ResultPaneState.Error);
-            return;
-        }
-        _translationService.SetEngine("llm");
-        UpdateEngineButtons("llm");
-        if (!string.IsNullOrEmpty(_currentSourceText))
-            _ = TranslateAsync(_currentSourceText, _currentTargetLanguage);
-    }
-
-    private void UpdateEngineButtons(string engine)
-    {
-        // LLM button disabled state when no API key
-        BtnLlm.IsEnabled = _llmAvailable;
-        BtnLlm.Opacity = _llmAvailable ? 1.0 : 0.4;
-        BtnLlm.ToolTip = _llmAvailable
-            ? "LLM 翻譯 (Alt+L)"
-            : "請先在設定中輸入 API Key 才能使用 LLM 翻譯";
-        if (!_llmAvailable && engine == "llm")
-            engine = "google"; // fallback
-
-        if (engine == "google")
-        {
-            BtnGoogle.Background = (System.Windows.Media.Brush)FindResource("SegmentActiveBrush");
-            BtnGoogle.Foreground = (System.Windows.Media.Brush)FindResource("SegmentActiveTextBrush");
-            BtnLlm.Background = (System.Windows.Media.Brush)FindResource("SegmentInactiveBrush");
-            BtnLlm.Foreground = (System.Windows.Media.Brush)FindResource("SegmentInactiveTextBrush");
-        }
-        else
-        {
-            BtnLlm.Background = (System.Windows.Media.Brush)FindResource("SegmentActiveBrush");
-            BtnLlm.Foreground = (System.Windows.Media.Brush)FindResource("SegmentActiveTextBrush");
-            BtnGoogle.Background = (System.Windows.Media.Brush)FindResource("SegmentInactiveBrush");
-            BtnGoogle.Foreground = (System.Windows.Media.Brush)FindResource("SegmentInactiveTextBrush");
-        }
-    }
-
-    // Pin toggle
     private void Pin_Click(object sender, RoutedEventArgs e)
     {
         Topmost = !Topmost;
@@ -514,416 +295,486 @@ public partial class TranslationWindow : Window
     private void UpdatePinVisual()
     {
         BtnPin.Opacity = 1.0;
-        BtnPin.Foreground = Topmost
-            ? (System.Windows.Media.Brush)FindResource("AccentPrimaryBrush")
-            : (System.Windows.Media.Brush)FindResource("TextSecondaryBrush");
+        BtnPin.SetResourceReference(ForegroundProperty, Topmost ? "AccentPrimaryBrush" : "TextSecondaryBrush");
         BtnPin.ToolTip = Topmost ? "取消置頂" : "置頂";
     }
 
-    // Minimize to tray
-    private void Minimize_Click(object sender, RoutedEventArgs e)
+    private void Minimize_Click(object sender, RoutedEventArgs e) => HideWindow();
+
+    private void Close_Click(object sender, RoutedEventArgs e) => HideWindow();
+
+    /// <summary>
+    /// Alt+F4 only hides the window as well: a closed one could never be shown again. When the program ends,
+    /// WPF closes it no matter what is said here.
+    /// </summary>
+    protected override void OnClosing(CancelEventArgs e)
     {
+        base.OnClosing(e);
+        e.Cancel = true;
         HideWindow();
     }
 
-    // Close to tray
-    private void Close_Click(object sender, RoutedEventArgs e)
-    {
-        HideWindow();
-    }
+    // ── Languages ────────────────────────────────────────────────────
 
-    public void HideWindow()
+    private void InitLanguageComboBoxes()
     {
-        // Hiding the window implies the user wants to abandon the current interaction.
-        // Cancel any in-flight translation + debounce so background work doesn't
-        // silently finish and mutate hidden-window state (history, error, etc).
-        CancelTranslationRequest();
-        _debounceTimer.Stop();
-
-        SavePosition();
-        var fadeOut = (Storyboard)FindResource("FadeOutStoryboard");
-        fadeOut.Begin(this);
-    }
-
-    private void FadeOut_Completed(object sender, EventArgs e)
-    {
-        Hide();
-    }
-
-    // TTS
-    private void TtsSource_Click(object sender, RoutedEventArgs e)
-    {
-        if (!string.IsNullOrWhiteSpace(InputTextBox.Text))
+        _isUpdatingControls = true;
+        SourceLanguageCombo.Items.Add(new ComboBoxItem { Content = "自動偵測", Tag = LanguageDetector.Auto });
+        foreach (var language in LanguageOptions.All)
         {
-            var sourceLanguage = !string.IsNullOrWhiteSpace(_currentSourceLanguage)
-                && !string.Equals(_currentSourceLanguage, "unknown", StringComparison.OrdinalIgnoreCase)
-                    ? _currentSourceLanguage
-                    : GetSelectedSourceCode();
-
-            if (string.IsNullOrWhiteSpace(sourceLanguage) || sourceLanguage == "auto")
-                return;
-
-            _ttsService.Speak(InputTextBox.Text, sourceLanguage);
+            SourceLanguageCombo.Items.Add(new ComboBoxItem { Content = language.Name, Tag = language.Code });
+            TargetLanguageCombo.Items.Add(new ComboBoxItem { Content = language.Name, Tag = language.Code });
         }
+        SourceLanguageCombo.SelectedIndex = 0;
+        TargetLanguageCombo.SelectedIndex = 0;
+        _isUpdatingControls = false;
     }
 
-    private void TtsTarget_Click(object sender, RoutedEventArgs e)
+    private void SelectLanguage(ComboBox combo, string code)
     {
-        if (!string.IsNullOrWhiteSpace(TranslationTextBox.Text))
-        {
-            _ttsService.Speak(TranslationTextBox.Text, _currentTargetLanguage);
-        }
+        _isUpdatingControls = true;
+        combo.SelectedItem = combo.Items.OfType<ComboBoxItem>().FirstOrDefault(item => (string)item.Tag == code) ?? combo.SelectedItem;
+        _isUpdatingControls = false;
     }
 
-    // Clear input
-    private void ClearInput_Click(object sender, RoutedEventArgs e)
+    private static string GetSelectedCode(ComboBox combo) => (string)((ComboBoxItem)combo.SelectedItem).Tag;
+
+    private void ShowDetectedLanguage(string code) =>
+        ((ComboBoxItem)SourceLanguageCombo.Items[0]).Content = code == LanguageDetector.UnknownCode
+            ? "自動偵測"
+            : $"自動偵測 ({LanguageOptions.GetName(code)})";
+
+    /// <summary>The language picked in the source list, or the one the text appears to be in.</summary>
+    private DetectedLanguage GetSource()
     {
-        CancelTranslationRequest();
-        InputTextBox.Text = "";
-        TranslationTextBox.Text = "";
-        ClearErrorDisplay();
-        SetResultPaneState(ResultPaneState.Idle);
-        _currentSourceLanguage = "";
-        SetSourceLanguageCombo("auto");
-        // Reset auto label
-        if (SourceLanguageCombo.Items[0] is System.Windows.Controls.ComboBoxItem autoItem)
-            autoItem.Content = "自動偵測";
+        var picked = GetSelectedCode(SourceLanguageCombo);
+        return picked == LanguageDetector.Auto
+            ? LanguageDetector.Detect(InputTextBox.Text)
+            : new DetectedLanguage(picked, IsCertain: true);
     }
 
-    // Copy translation result
-    private void CopyResult_Click(object sender, RoutedEventArgs e)
-    {
-        if (!string.IsNullOrEmpty(TranslationTextBox.Text))
-        {
-            System.Windows.Clipboard.SetText(TranslationTextBox.Text);
-            _ = ShowCopySuccessAsync(sender as System.Windows.Controls.Button ?? CopyResultButton);
-        }
-    }
-
-    private async Task ShowCopySuccessAsync(System.Windows.Controls.Button? button)
-    {
-        if (button is null)
-            return;
-
-        button.IsEnabled = false;
-
-        try
-        {
-            var successBrush =
-                TryFindResource("SuccessBrush") as System.Windows.Media.Brush ??
-                button.Foreground ??
-                TryFindResource("TextSecondaryBrush") as System.Windows.Media.Brush ??
-                System.Windows.Media.Brushes.LimeGreen;
-
-            button.Content = new System.Windows.Controls.TextBlock
-            {
-                Text = "\u2713",
-                Foreground = successBrush,
-                FontSize = button.FontSize,
-                HorizontalAlignment = System.Windows.HorizontalAlignment.Center,
-                VerticalAlignment = System.Windows.VerticalAlignment.Center
-            };
-
-            await Task.Delay(1500);
-        }
-        finally
-        {
-            button.Content = "\U0001F4CB";
-            // ClearValue 而非 IsEnabled=true：本地值優先級 > style trigger，
-            // 直接 set true 會讓 DataTrigger 永久失效，之後 TranslationTextBox 清空也不會 disabled
-            button.ClearValue(UIElement.IsEnabledProperty);
-        }
-    }
-
-    // Retry translation
-    private void Retry_Click(object sender, RoutedEventArgs e)
-    {
-        if (!string.IsNullOrEmpty(_currentSourceText))
-            _ = TranslateAsync(_currentSourceText, _currentTargetLanguage);
-    }
-
-    // Swap source ↔ target languages and text
-    private void OpenSettings_Click(object sender, RoutedEventArgs e)
-    {
-        if (System.Windows.Application.Current is App app)
-            app.OpenSettings();
-    }
-
-    private void SwapLanguages_Click(object sender, RoutedEventArgs e)
-    {
-        var translatedText = TranslationTextBox.Text;
-        if (string.IsNullOrWhiteSpace(translatedText)) return;
-
-        // Get current selections
-        var oldSourceCode = GetSelectedSourceCode();
-        var oldTargetCode = GetSelectedTargetCode();
-
-        // If source was "auto", use the detected source language instead
-        var actualSourceCode = oldSourceCode == "auto" ? _currentSourceLanguage : oldSourceCode;
-        if (string.IsNullOrEmpty(actualSourceCode) || actualSourceCode == "unknown")
-            actualSourceCode = "en";
-
-        // Swap: old target → new source, old source → new target
-        SetSourceLanguageCombo(oldTargetCode);
-        SetTargetLanguageCombo(actualSourceCode);
-
-        // Reset auto-detect label if it was showing
-        if (SourceLanguageCombo.Items[0] is System.Windows.Controls.ComboBoxItem autoItem)
-            autoItem.Content = "自動偵測";
-
-        // Move translated text to input
-        _suppressLanguageChangeEvent = true;
-        InputTextBox.Text = translatedText;
-        _suppressLanguageChangeEvent = false;
-
-        // Translate with swapped settings
-        _currentSourceText = translatedText;
-        _currentTargetLanguage = actualSourceCode;
-        _ = TranslateAsync(translatedText, actualSourceCode);
-    }
-
-    // Language combo selection changes
     private void SourceLanguageCombo_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
     {
-        if (_suppressLanguageChangeEvent) return;
-        // Reset auto-detect label
-        if (SourceLanguageCombo.Items[0] is System.Windows.Controls.ComboBoxItem autoItem)
-            autoItem.Content = "自動偵測";
-
-        RetranslateWithCurrentSettings();
+        if (_isUpdatingControls)
+            return;
+        ShowDetectedLanguage(LanguageDetector.UnknownCode);
+        _ = TranslateAsync();
     }
 
     private void TargetLanguageCombo_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
     {
-        if (_suppressLanguageChangeEvent) return;
-        RetranslateWithCurrentSettings();
+        if (_isUpdatingControls)
+            return;
+
+        var picked = GetSelectedCode(TargetLanguageCombo);
+        _pickedTarget = picked;
+
+        // Whoever writes Chinese and wants Japanese wants it the next time as well.
+        var writesChinese = string.IsNullOrWhiteSpace(InputTextBox.Text) || LanguageDetector.IsChinese(GetSource().Code);
+        if (writesChinese && !LanguageDetector.IsChinese(picked))
+            _settingsService.Remember(settings => settings with { ChineseTargetLanguage = picked });
+
+        _ = TranslateAsync();
     }
 
-    private void RetranslateWithCurrentSettings()
+    private void SwapLanguages_Click(object sender, RoutedEventArgs e) => SwapLanguages();
+
+    /// <summary>The translation becomes the text and goes back to the language the original was in.</summary>
+    private void SwapLanguages()
     {
-        var text = InputTextBox.Text;
-        if (string.IsNullOrWhiteSpace(text)) return;
+        var translation = TranslationTextBox.Text;
+        if (string.IsNullOrWhiteSpace(translation))
+            return;
 
-        var sourceCode = GetSelectedSourceCode();
-        var targetCode = GetSelectedTargetCode();
-
-        // If source is auto, use LanguageDetector
-        if (sourceCode == "auto")
-        {
-            targetCode = LanguageDetector.GetTargetLanguage(text);
-            SetTargetLanguageCombo(targetCode);
-        }
-
-        _currentSourceText = text;
-        _currentTargetLanguage = targetCode;
-        _ = TranslateAsync(text, targetCode);
+        var goesBack = LanguageOptions.IsOffered(_sourceLanguage) && _sourceLanguage != _targetLanguage;
+        var original = goesBack ? _sourceLanguage : null;
+        StartOver();
+        SetInputText(translation);
+        _pickedTarget = original;
+        _ = TranslateAsync();
     }
 
-    // Input debounce for re-translation on edit
+    /// <summary>Chooses the font for Han characters: the same character is drawn differently in Taiwan, China and Japan.</summary>
+    private static void SetTextLanguage(TextBox box, string code) =>
+        box.Language = XmlLanguage.GetLanguage(code is "ja" or "ko" or "zh-CN" ? code : "zh-TW");
+
+    // ── Typing ───────────────────────────────────────────────────────
+
+    private void SetInputText(string text)
+    {
+        _isUpdatingControls = true;
+        InputTextBox.Text = text;
+        _isUpdatingControls = false;
+    }
+
+    /// <summary>With an input method (Zhuyin, kana) the box already contains the syllables that are not converted yet.</summary>
+    private void FollowInputMethod()
+    {
+        TextCompositionManager.AddPreviewTextInputStartHandler(InputTextBox, (_, _) => _compositionUpdatedAt = Environment.TickCount64);
+        TextCompositionManager.AddPreviewTextInputUpdateHandler(InputTextBox, (_, _) => _compositionUpdatedAt = Environment.TickCount64);
+        InputTextBox.PreviewTextInput += (_, _) => _compositionUpdatedAt = null;
+    }
+
     private void InputTextBox_TextChanged(object sender, System.Windows.Controls.TextChangedEventArgs e)
     {
-        var selectedSourceCode = GetSelectedSourceCode();
-        _currentSourceLanguage = selectedSourceCode == "auto" ? "" : selectedSourceCode;
-        _debounceTimer.Stop();
-        _debounceTimer.Start();
-    }
-
-    private void DebounceTimer_Tick(object? sender, EventArgs e)
-    {
-        _debounceTimer.Stop();
-        var newText = InputTextBox.Text;
-        if (!string.IsNullOrWhiteSpace(newText) && newText != _currentSourceText)
-        {
-            _currentSourceText = newText;
-
-            var sourceCode = GetSelectedSourceCode();
-            if (sourceCode == "auto")
-            {
-                _currentTargetLanguage = LanguageDetector.GetTargetLanguage(newText);
-                SetTargetLanguageCombo(_currentTargetLanguage);
-            }
-            else
-            {
-                _currentTargetLanguage = GetSelectedTargetCode();
-            }
-
-            _ = TranslateAsync(newText, _currentTargetLanguage);
-        }
-    }
-
-    // History panel
-    private void ToggleHistory_Click(object sender, RoutedEventArgs e)
-    {
-        _historyExpanded = !_historyExpanded;
-        HistoryArrow.Text = _historyExpanded ? "\u25BC" : "\u25B2";
-        BtnClearHistory.Visibility = _historyExpanded ? Visibility.Visible : Visibility.Collapsed;
-
-        if (_historyExpanded)
-            RefreshHistoryList();
-        else
-        {
-            HistoryListBox.Visibility = Visibility.Collapsed;
-            HistoryEmptyState.Visibility = Visibility.Collapsed;
-        }
-    }
-
-    private void RefreshHistoryList()
-    {
-        var entries = _historyService.GetAll().Reverse().ToList();
-        HistoryListBox.ItemsSource = entries;
-
-        var isEmpty = entries.Count == 0;
-        HistoryListBox.Visibility = isEmpty ? Visibility.Collapsed : Visibility.Visible;
-        HistoryEmptyState.Visibility = isEmpty ? Visibility.Visible : Visibility.Collapsed;
-        BtnClearHistory.IsEnabled = !isEmpty;
-    }
-
-    private void ClearHistory_Click(object sender, RoutedEventArgs e)
-    {
-        var confirm = System.Windows.MessageBox.Show(
-            this,
-            "確定要清空所有歷史紀錄嗎？此操作無法復原。",
-            "清空歷史",
-            MessageBoxButton.OKCancel,
-            MessageBoxImage.Warning,
-            MessageBoxResult.Cancel);
-        if (confirm != MessageBoxResult.OK) return;
-
-        _historyService.Clear();
-        UpdateHistoryLabel();
-        if (_historyExpanded)
-            RefreshHistoryList();
-    }
-
-    private void HistoryListBox_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
-    {
-        if (HistoryListBox.SelectedItem is not TranslationHistoryEntry entry)
+        if (_isUpdatingControls)
             return;
 
-        var sourceCode = string.IsNullOrEmpty(entry.SourceLanguage) || entry.SourceLanguage == "unknown"
-            ? "auto"
-            : entry.SourceLanguage;
+        _typingTimer.Stop();
 
-        // Cancel any in-flight translation + debounce to ensure cached result isn't overwritten.
-        // Set _currentSourceText BEFORE changing InputTextBox.Text so the debounce timer tick
-        // sees newText == _currentSourceText and skips a redundant translation.
-        CancelTranslationRequest();
-        _debounceTimer.Stop();
-        _currentSourceText = entry.SourceText;
-        _currentTargetLanguage = entry.TargetLanguage;
-        // Normalize "unknown" / "auto" to empty so downstream consumers
-        // (TtsSource_Click, SwapLanguages_Click) don't need repeat guards.
-        _currentSourceLanguage = sourceCode == "auto" ? "" : sourceCode;
+        // All of the text was replaced or deleted at once: what comes now is another text, not an edit of this one.
+        var removed = e.Changes.Sum(change => change.RemovedLength);
+        var lengthBefore = InputTextBox.Text.Length + removed - e.Changes.Sum(change => change.AddedLength);
+        if (_translatedSource.Length > 0 && removed == lengthBefore)
+            StartOver();
+        if (InputTextBox.Text.Length == 0)
+            return;
 
-        _suppressLanguageChangeEvent = true;
-        InputTextBox.Text = entry.SourceText;
-        SetSourceLanguageCombo(sourceCode);
-        SetTargetLanguageCombo(entry.TargetLanguage);
-        _suppressLanguageChangeEvent = false;
-
-        if (SourceLanguageCombo.Items[0] is System.Windows.Controls.ComboBoxItem autoItem)
-            autoItem.Content = "自動偵測";
-
-        // Direct cache replay — skip API call, use the stored TranslatedText.
-        TranslationTextBox.Text = entry.TranslatedText;
-        ClearErrorDisplay();
-        SetResultPaneState(ResultPaneState.Success);
-
-        // Collapse panel after selection (previous UX contract preserved)
-        _historyExpanded = false;
-        HistoryListBox.Visibility = Visibility.Collapsed;
-        HistoryEmptyState.Visibility = Visibility.Collapsed;
-        BtnClearHistory.Visibility = Visibility.Collapsed;
-        HistoryArrow.Text = "\u25B2";
-        HistoryListBox.SelectedItem = null;
+        _typingTimer.Interval = _translationService.CurrentEngineName == TranslationService.LlmEngineKey ? TypingPauseLlm : TypingPause;
+        _typingTimer.Start();
     }
 
-    private void UpdateHistoryLabel()
+    private void TypingTimer_Tick(object? sender, EventArgs e)
     {
-        HistoryLabel.Text = $"歷史紀錄 ({_historyService.GetAll().Count} 筆)";
+        if (_compositionUpdatedAt is { } updatedAt
+            && Environment.TickCount64 - updatedAt < CompositionTimeout.TotalMilliseconds)
+            return; // looks again after the next interval
+
+        _typingTimer.Stop();
+        if (InputTextBox.Text != _translatedSource)
+            _ = TranslateAsync(isEdit: true);
     }
 
-    // Language name mapping
-    private static string GetLanguageName(string code) => code.ToLower() switch
+    private void ClearInput_Click(object sender, RoutedEventArgs e)
     {
-        "zh" or "zh-cn" or "zh-tw" or "zh-hant" or "zh-hans" => "中文",
-        "en" => "English",
-        "ja" => "日本語",
-        "ko" => "한국어",
-        "fr" => "Français",
-        "de" => "Deutsch",
-        "es" => "Español",
-        "pt" => "Português",
-        "ru" => "Русский",
-        "ar" => "العربية",
-        "th" => "ไทย",
-        "vi" => "Tiếng Việt",
-        "hi" => "हिन्दी",
-        "it" => "Italiano",
-        "nl" => "Nederlands",
-        "pl" => "Polski",
-        "tr" => "Türkçe",
-        "id" => "Bahasa Indonesia",
-        "ms" => "Bahasa Melayu",
-        "uk" => "Українська",
-        "sv" => "Svenska",
-        _ => code
-    };
+        SetInputText("");
+        StartOver();
+        InputTextBox.Focus();
+    }
 
-    // Position persistence
-    private void RestorePosition(AppSettings settings)
+    // ── Translating ──────────────────────────────────────────────────
+
+    /// <summary>Forgets everything that belongs to the previous text, including the languages picked for it.</summary>
+    private void StartOver()
     {
-        // Apply DPI-scaled size: LayoutTransform handles content scaling,
-        // but Window size needs to match so the content isn't clipped
-        var w = settings.WindowWidth;
-        var h = settings.WindowHeight;
-        if (_dpiScale > 1.05)
+        CancelRequest();
+        _typingTimer.Stop();
+        _ttsService.Stop();
+
+        _translatedSource = "";
+        _sourceLanguage = LanguageDetector.UnknownCode;
+        _pickedTarget = null;
+        _wasInterrupted = false;
+        _newestEntryIsEdit = false;
+
+        SelectLanguage(SourceLanguageCombo, LanguageDetector.Auto);
+        ShowDetectedLanguage(LanguageDetector.UnknownCode);
+        ClearResult();
+    }
+
+    private void ClearResult()
+    {
+        TranslationTextBox.Text = "";
+        ShowNote("");
+        SetResultPaneState(ResultPaneState.Idle);
+    }
+
+    private void CancelRequest()
+    {
+        _request?.Cancel();
+        _request = null;
+    }
+
+    /// <param name="isEdit">The text grew out of the previous one, whose translation stays until the new one is there.</param>
+    private async Task TranslateAsync(bool isEdit = false)
+    {
+        CancelRequest();
+        _typingTimer.Stop();
+        _wasInterrupted = false;
+
+        var text = InputTextBox.Text;
+        _translatedSource = text;
+        if (string.IsNullOrWhiteSpace(text))
         {
-            // If stored size is the default (720x400), scale it up for DPI
-            // If user manually resized, use their size as-is
-            if (Math.Abs(w - 720) < 1 && Math.Abs(h - 400) < 1)
-            {
-                w *= _dpiScale;
-                h *= _dpiScale;
-            }
+            ClearResult();
+            return;
         }
 
-        Left = settings.WindowX;
-        Top = settings.WindowY;
-        Width = w;
-        Height = h;
-        Topmost = settings.AlwaysOnTop;
-        UpdatePinVisual();
+        var source = GetSource();
+        var isAutomatic = GetSelectedCode(SourceLanguageCombo) == LanguageDetector.Auto;
+        _sourceLanguage = source.Code;
+        _targetLanguage = _pickedTarget
+            ?? LanguageDetector.GetTargetLanguage(source, _settingsService.Load().ChineseTargetLanguage);
+        SelectLanguage(TargetLanguageCombo, _targetLanguage);
+        SetTextLanguage(InputTextBox, _sourceLanguage);
+
+        if (isEdit)
+            ShowNote("");
+        else
+            ClearResult();
+
+        var request = _request = new CancellationTokenSource();
+        var partial = new PartialText();
+        var progress = ShowProgressOf(partial);
+        try
+        {
+            // The services tell languages apart better than we do, except for short Japanese that looks like Chinese.
+            var statedSource = isAutomatic && source.Code != "ja" ? LanguageDetector.Auto : source.Code;
+            var result = await _translationService.TranslateAsync(text, _targetLanguage, statedSource, partial, request.Token);
+
+            progress.Stop();
+            if (_request != request)
+                return; // something newer took over, or the window was closed
+            _request = null;
+
+            if (!result.IsSuccess)
+            {
+                ShowError(result);
+                return;
+            }
+
+            if (!source.IsCertain && result.DetectedSourceLanguage is not ("" or LanguageDetector.UnknownCode))
+                _sourceLanguage = result.DetectedSourceLanguage;
+            if (isAutomatic)
+                ShowDetectedLanguage(_sourceLanguage);
+
+            ShowTranslation(result);
+            AddToHistory(text, result, isEdit);
+        }
+        catch (Exception ex) // nobody awaits this method: without this the error would vanish
+        {
+            AppLog.Warn("window", "showing a translation failed", ex);
+        }
+        finally
+        {
+            progress.Stop();
+        }
     }
 
-    private void SavePosition()
+    /// <summary>Takes the growing translation from the network thread; the window looks at it at its own pace.</summary>
+    private sealed class PartialText : IProgress<string>
+    {
+        private volatile string _text = "";
+
+        public string Text => _text;
+
+        public void Report(string value) => _text = value;
+    }
+
+    private DispatcherTimer ShowProgressOf(PartialText partial)
+    {
+        var request = _request;
+        var startedAt = Environment.TickCount64;
+        return new DispatcherTimer(ProgressInterval, DispatcherPriority.Normal, (timer, _) =>
+        {
+            if (_request != request)
+                ((DispatcherTimer)timer!).Stop(); // cancelled, but the engine has not noticed yet
+            else if (partial.Text.Length > 0)
+            {
+                SetTranslation(partial.Text);
+                SetResultPaneState(ResultPaneState.Success);
+                ShowNote($"{_llmName} 翻譯中…");
+            }
+            else if (Environment.TickCount64 - startedAt > LoadingDelay.TotalMilliseconds)
+            {
+                if (TranslationTextBox.Text.Length == 0)
+                    SetResultPaneState(ResultPaneState.Loading);
+                else
+                    ShowNote("更新譯文中…");
+            }
+        }, Dispatcher);
+    }
+
+    private void ShowTranslation(TranslationResult result)
+    {
+        var isAppearing = _resultState != ResultPaneState.Success;
+        SetTranslation(result.TranslatedText);
+        SetResultPaneState(ResultPaneState.Success);
+        if (isAppearing)
+            ((Storyboard)FindResource("ResultFadeInStoryboard")).Begin(this);
+
+        var remarks = new List<string>
+        {
+            result.FallbackReason == ErrorKind.None
+                ? $"由 {result.ServedBy} 翻譯"
+                : $"{ErrorTexts.Describe(result.FallbackReason, _llmName)}，改由 {result.ServedBy} 翻譯"
+        };
+        if (result.IsSourceCut)
+            remarks.Add($"原文太長，只翻了前 {TranslationService.MaxTextLength:N0} 字");
+        if (result.IsOutputCut)
+            remarks.Add("譯文太長，後面被截斷了");
+        ShowNote(
+            string.Join("；", remarks),
+            isWarning: result.FallbackReason != ErrorKind.None || result.IsSourceCut || result.IsOutputCut,
+            offerSettings: ErrorTexts.NeedsSettings(result.FallbackReason));
+    }
+
+    private void SetTranslation(string text)
+    {
+        SetTextLanguage(TranslationTextBox, _targetLanguage);
+
+        var shown = TranslationTextBox.Text;
+        if (shown.Length > 0 && text.StartsWith(shown, StringComparison.Ordinal))
+            TranslationTextBox.AppendText(text[shown.Length..]); // leaves the scroll position and a selection alone
+        else
+            TranslationTextBox.Text = text;
+    }
+
+    private void SetResultPaneState(ResultPaneState state)
+    {
+        if (state == _resultState)
+            return;
+        var wasLoading = _resultState == ResultPaneState.Loading;
+        _resultState = state;
+
+        ShimmerPanel.Visibility = state == ResultPaneState.Loading ? Visibility.Visible : Visibility.Collapsed;
+        ErrorPanel.Visibility = state == ResultPaneState.Error ? Visibility.Visible : Visibility.Collapsed;
+        TranslationTextBox.Visibility = state == ResultPaneState.Success ? Visibility.Visible : Visibility.Collapsed;
+
+        var shimmer = (Storyboard)FindResource("ShimmerStoryboard");
+        if (state == ResultPaneState.Loading)
+            shimmer.Begin(this, isControllable: true);
+        else if (wasLoading)
+            shimmer.Stop(this);
+    }
+
+    private void ShowError(TranslationResult result)
+    {
+        var isLlm = _translationService.CurrentEngineName == TranslationService.LlmEngineKey
+            && result.FallbackReason == ErrorKind.None;
+        ErrorText.Text = ErrorTexts.DescribeWithAdvice(result.ErrorKind, isLlm ? _llmName : ErrorTexts.FreeService);
+        OpenSettingsActionText.Visibility = ErrorTexts.NeedsSettings(result.ErrorKind) ? Visibility.Visible : Visibility.Collapsed;
+        TranslationTextBox.Text = "";
+        ShowNote("");
+        SetResultPaneState(ResultPaneState.Error);
+    }
+
+    /// <summary>The line below the translation: where it came from, or what the user should know about it.</summary>
+    private void ShowNote(string text, bool isWarning = false, bool offerSettings = false)
+    {
+        ResultNote.Inlines.Clear();
+        ResultNote.Inlines.Add(text);
+        ResultNote.SetResourceReference(ForegroundProperty, isWarning ? "WarningBrush" : "TextTertiaryBrush");
+        ResultNote.Visibility = text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        if (!offerSettings)
+            return;
+
+        var link = new Hyperlink(new Run("開啟設定"));
+        link.SetResourceReference(TextElement.ForegroundProperty, "AccentPrimaryBrush");
+        link.Click += OpenSettings_Click;
+        ResultNote.Inlines.Add("　");
+        ResultNote.Inlines.Add(link);
+    }
+
+    private void Retry_Click(object sender, RoutedEventArgs e) => Retry();
+
+    /// <summary>Asks again for real: neither a remembered answer nor the pause after an LLM failure counts.</summary>
+    private void Retry()
+    {
+        _translationService.ForgetResults();
+        _ = TranslateAsync();
+    }
+
+    // ── Engines ──────────────────────────────────────────────────────
+
+    private void EngineFree_Click(object sender, RoutedEventArgs e) => SwitchEngine(TranslationService.FreeEngineKey);
+
+    private void EngineLlm_Click(object sender, RoutedEventArgs e) => SwitchEngine(TranslationService.LlmEngineKey);
+
+    /// <summary>The app stores the choice and keeps the tray menu in step; it reports back through <see cref="OnEngineChanged"/>.</summary>
+    private static void SwitchEngine(string engine) => (System.Windows.Application.Current as App)?.SwitchEngine(engine);
+
+    public void OnEngineChanged()
+    {
+        RefreshEngines();
+        if (IsVisible)
+            _ = TranslateAsync();
+    }
+
+    public void RefreshEngines()
     {
         var settings = _settingsService.Load();
-        var updated = settings with
-        {
-            WindowX = Left,
-            WindowY = Top,
-            WindowWidth = Width,
-            WindowHeight = Height,
-            AlwaysOnTop = Topmost
-        };
-        _settingsService.Save(updated);
+        var hasKey = SettingsService.GetEffectiveApiKey(settings, settings.LlmProvider).Length > 0;
+        _llmName = LlmModelCatalog.GetProviderName(settings.LlmProvider);
+
+        BtnLlm.Content = _llmName;
+        BtnLlm.ToolTip = hasKey ? $"用 {_llmName} 翻譯 (Alt+L)" : $"還沒填 {_llmName} 的 API Key，按這裡去設定";
+
+        var isLlm = _translationService.CurrentEngineName == TranslationService.LlmEngineKey;
+        Highlight(BtnFree, !isLlm);
+        Highlight(BtnLlm, isLlm);
     }
 
-    protected override void OnPreviewKeyDown(System.Windows.Input.KeyEventArgs e)
+    private static void Highlight(System.Windows.Controls.Button button, bool isActive)
     {
-        if (e.Key == Key.Escape)
+        button.SetResourceReference(BackgroundProperty, isActive ? "SegmentActiveBrush" : "SegmentInactiveBrush");
+        button.SetResourceReference(ForegroundProperty, isActive ? "SegmentActiveTextBrush" : "SegmentInactiveTextBrush");
+    }
+
+    private void OpenSettings_Click(object sender, RoutedEventArgs e) =>
+        (System.Windows.Application.Current as App)?.OpenSettings();
+
+    // ── Reading aloud ────────────────────────────────────────────────
+
+    private void TtsSource_Click(object sender, RoutedEventArgs e) =>
+        Speak(InputTextBox.Text, InputTextBox.Text == _translatedSource ? _sourceLanguage : GetSource().Code);
+
+    private void TtsTarget_Click(object sender, RoutedEventArgs e) => Speak(TranslationTextBox.Text, _targetLanguage);
+
+    private void Speak(string text, string language)
+    {
+        if (string.IsNullOrWhiteSpace(text) || _ttsService.Toggle(text, language))
+            return;
+
+        ShowNote(language == LanguageDetector.UnknownCode
+            ? "看不出這是哪種語言，請在左上角選好再朗讀"
+            : $"Windows 沒有裝{LanguageOptions.GetName(language)}語音，可以到「設定 → 時間與語言 → 語言與地區」加裝，裝好後請重新開啟本程式", isWarning: true);
+    }
+
+    // ── Copying ──────────────────────────────────────────────────────
+
+    private void CopyResult_Click(object sender, RoutedEventArgs e) => CopyResult();
+
+    private void CopyResult()
+    {
+        var text = TranslationTextBox.Text;
+        if (text.Length == 0)
+            return;
+
+        try
         {
-            HideWindow();
-            e.Handled = true;
+            // Many programs run lines together that are separated by \n alone.
+            System.Windows.Clipboard.SetText(text.ReplaceLineEndings("\r\n"));
+        }
+        catch (ExternalException ex)
+        {
+            AppLog.Warn("copy", "the clipboard is in use", ex);
+            ShowNote("沒有複製到：剪貼簿正被別的程式佔用，請再按一次", isWarning: true);
             return;
         }
-        base.OnPreviewKeyDown(e);
+
+        ShowNote("已複製譯文");
+        _ = ShowCopySuccessAsync(CopyResultButton);
     }
 
-    protected override void OnClosed(EventArgs e)
+    private async Task ShowCopySuccessAsync(System.Windows.Controls.Button button)
     {
-        CancelTranslationRequest();
-        base.OnClosed(e);
+        button.IsEnabled = false;
+        var checkMark = new System.Windows.Controls.TextBlock
+        {
+            Text = "\u2713",
+            FontSize = button.FontSize,
+            HorizontalAlignment = System.Windows.HorizontalAlignment.Center,
+            VerticalAlignment = System.Windows.VerticalAlignment.Center
+        };
+        checkMark.SetResourceReference(System.Windows.Controls.TextBlock.ForegroundProperty, "SuccessBrush");
+        button.Content = checkMark;
+
+        await Task.Delay(1500);
+
+        button.Content = "\U0001F4CB";
+        // ClearValue 而非 IsEnabled=true：本地值優先級 > style trigger，
+        // 直接 set true 會讓 DataTrigger 永久失效，之後 TranslationTextBox 清空也不會 disabled
+        button.ClearValue(IsEnabledProperty);
     }
 }

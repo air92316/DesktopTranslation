@@ -4,7 +4,7 @@ using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
-using System.Windows.Media;
+using DesktopTranslation.Helpers;
 using DesktopTranslation.Models;
 using DesktopTranslation.Services;
 using DesktopTranslation.Services.Llm;
@@ -13,6 +13,8 @@ namespace DesktopTranslation.Views;
 
 public partial class SettingsWindow : Window
 {
+    private static readonly TimeSpan TestTimeout = TimeSpan.FromSeconds(20);
+
     private readonly SettingsService _settingsService;
     private readonly Action<AppSettings> _onSettingsApplied;
     private AppSettings? _loadedSnapshot;
@@ -30,20 +32,19 @@ public partial class SettingsWindow : Window
         _settingsService = settingsService;
         _onSettingsApplied = onSettingsApplied;
         LoadSettings();
-        Loaded += (_, _) => ApplyDpiScaling();
+        UiScale.ApplyToDialog(this, _workingSettings.UiScale);
     }
 
-    private void ApplyDpiScaling()
+    /// <summary>For a user who wants to switch to the LLM and only has to fill in the key.</summary>
+    public void SelectLlm()
     {
-        var scale = Helpers.Win32Interop.GetSystemDpiScale();
-        if (scale > 1.05)
-        {
-            var transform = new System.Windows.Media.ScaleTransform(scale, scale);
-            if (Content is FrameworkElement root)
-                root.LayoutTransform = transform;
-            Width *= scale;
-            Height *= scale;
-        }
+        var hadChanges = IsDirty();
+        RbLlm.IsChecked = true;
+        if (!hadChanges)
+            _loadedSnapshot = ReadCurrentSettings(); // closing the page again must not ask whether to save this
+
+        TxtApiKey.BringIntoView();
+        TxtApiKey.Focus();
     }
 
     private void TitleBar_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
@@ -60,8 +61,8 @@ public partial class SettingsWindow : Window
         _suppressProviderEvents = true;
         try
         {
-            RbGoogle.IsChecked = settings.Engine == "google";
-            RbLlm.IsChecked = settings.Engine == "llm";
+            RbFree.IsChecked = settings.Engine == TranslationService.FreeEngineKey;
+            RbLlm.IsChecked = settings.Engine == TranslationService.LlmEngineKey;
 
             CbProvider.SelectedIndex = settings.LlmProvider switch
             {
@@ -174,6 +175,11 @@ public partial class SettingsWindow : Window
 
         TxtApiKey.Password = SettingsService.GetEffectiveApiKey(settings, provider);
         PnlBaseUrl.Visibility = provider == "openai" ? Visibility.Visible : Visibility.Collapsed;
+        PnlTemperature.Visibility = provider == "openai" ? Visibility.Visible : Visibility.Collapsed;
+        TxtCreditsHint.Visibility = provider == "claude" ? Visibility.Visible : Visibility.Collapsed;
+        TxtMaxTokensHint.Text = provider == "openai"
+            ? "翻譯長文時會自動加大；填了 Base URL 則照這裡的數字。"
+            : "翻譯長文時會自動加大。";
     }
 
     private static List<LlmModelEntry> BuildDisplayList(IReadOnlyList<LlmModelEntry> raw, string defaultId)
@@ -220,7 +226,10 @@ public partial class SettingsWindow : Window
         return entry.Id;
     }
 
-    private AppSettings ReadCurrentSettings()
+    private AppSettings ReadCurrentSettings() => ApplyInputTo(_workingSettings);
+
+    /// <summary>Sets everything this window can change and leaves the rest of <paramref name="settings"/> alone.</summary>
+    private AppSettings ApplyInputTo(AppSettings settings)
     {
         // _workingSettings carries per-provider keys captured during provider switches.
         // _loadedSnapshot is the post-normalize baseline used by IsDirty comparison only.
@@ -228,9 +237,9 @@ public partial class SettingsWindow : Window
         var themeTag = (CbTheme.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "system";
         var provider = GetSelectedProvider(CbProvider);
         var modelId = GetSelectedModelId();
-        var apiKey = TxtApiKey.Password;
+        var apiKey = TxtApiKey.Password.Trim();
 
-        var withApiKey = baseline with
+        var withApiKey = settings with
         {
             ApiKey = apiKey,
             ClaudeApiKey = provider == "claude" ? apiKey : baseline.ClaudeApiKey,
@@ -240,7 +249,7 @@ public partial class SettingsWindow : Window
 
         return withApiKey with
         {
-            Engine = RbLlm.IsChecked == true ? "llm" : "google",
+            Engine = RbLlm.IsChecked == true ? TranslationService.LlmEngineKey : TranslationService.FreeEngineKey,
             LlmProvider = provider,
             LlmModel = modelId,
             LlmBaseUrl = TxtBaseUrl.Text.Trim(),
@@ -267,14 +276,22 @@ public partial class SettingsWindow : Window
 
     private async Task SaveAndCloseAsync()
     {
-        var updated = ReadCurrentSettings();
+        if (RbLlm.IsChecked == true && TxtApiKey.Password.Trim().Length == 0)
+        {
+            SelectLlm();
+            SetTestStatus($"還沒填 {SelectedProviderName} 的 API Key；沒有的話請改選「免費翻譯」", "ErrorBrush");
+            return;
+        }
+        if (!CheckBaseUrl())
+            return;
 
         try
         {
-            _settingsService.Save(updated);
+            // The translation window saves its position and languages while this one is open.
+            var updated = _settingsService.Update(ApplyInputTo);
             AutoStartService.SetEnabled(updated.AutoStart);
             _onSettingsApplied(updated);
-            _loadedSnapshot = updated;
+            _loadedSnapshot = ReadCurrentSettings();
         }
         catch (Exception ex)
         {
@@ -396,8 +413,7 @@ public partial class SettingsWindow : Window
                 await SaveAndCloseAsync();
                 break;
             case MessageBoxResult.No:
-                _allowClose = true;
-                Close();
+                e.Cancel = false; // lets this closing go on; WPF does not allow another Close() in the middle of it
                 break;
             // Cancel: stay open, e.Cancel already set true
         }
@@ -420,24 +436,8 @@ public partial class SettingsWindow : Window
         if (_suppressProviderEvents) return;
         if (_loadedSnapshot is null) return;
 
-        // Capture whatever is in the key field for the previous provider before switching.
-        // An empty value is captured too, so clearing a key and then switching provider
-        // actually removes it instead of silently resurrecting the old value.
-        var previousProvider = _workingSettings.LlmProvider;
-        var typedKey = TxtApiKey.Password;
-        if (previousProvider is "claude" or "openai" or "gemini")
-        {
-            _workingSettings = previousProvider switch
-            {
-                "claude" => _workingSettings with { ClaudeApiKey = typedKey, ApiKey = typedKey },
-                "openai" => _workingSettings with { OpenAiApiKey = typedKey, ApiKey = typedKey },
-                "gemini" => _workingSettings with { GeminiApiKey = typedKey, ApiKey = typedKey },
-                _ => _workingSettings,
-            };
-        }
-
         var provider = GetSelectedProvider(CbProvider);
-        _workingSettings = _workingSettings with { LlmProvider = provider };
+        _workingSettings = SwitchProvider(_workingSettings, TxtApiKey.Password.Trim(), provider, _loadedSnapshot);
 
         _suppressProviderEvents = true;
         try
@@ -450,6 +450,26 @@ public partial class SettingsWindow : Window
         }
 
         if (TxtTestStatus is not null) TxtTestStatus.Text = "";
+    }
+
+    /// <summary>
+    /// The key in the field stays with the provider it was typed for, also when it was cleared. The new provider
+    /// starts with its own key and model: those of the previous one would only make its requests fail.
+    /// </summary>
+    internal static AppSettings SwitchProvider(AppSettings working, string typedKey, string provider, AppSettings loaded)
+    {
+        var withTypedKey = working.LlmProvider switch
+        {
+            "openai" => working with { OpenAiApiKey = typedKey },
+            "gemini" => working with { GeminiApiKey = typedKey },
+            _ => working with { ClaudeApiKey = typedKey },
+        };
+        return withTypedKey with
+        {
+            LlmProvider = provider,
+            LlmModel = provider == loaded.LlmProvider ? loaded.LlmModel : "",
+            ApiKey = "", // GetEffectiveApiKey would offer it to a provider that has no key yet
+        };
     }
 
     private void CbModel_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -484,42 +504,61 @@ public partial class SettingsWindow : Window
 
     private void ResetAdvanced_Click(object sender, RoutedEventArgs e)
     {
-        SliderTemperature.Value = 0.3;
-        SliderMaxTokens.Value = 2048;
+        var defaults = new AppSettings();
+        SliderTemperature.Value = defaults.LlmTemperature;
+        SliderMaxTokens.Value = defaults.LlmMaxTokens;
     }
+
+    private string SelectedProviderName => LlmModelCatalog.GetProviderName(GetSelectedProvider(CbProvider));
+
+    private void GetApiKey_Click(object sender, RoutedEventArgs e)
+    {
+        var page = GetSelectedProvider(CbProvider) switch
+        {
+            "openai" => "https://platform.openai.com/api-keys",
+            "gemini" => "https://aistudio.google.com/apikey",
+            _ => "https://platform.claude.com/keys/api-keys",
+        };
+        Process.Start(new ProcessStartInfo(page) { UseShellExecute = true });
+    }
+
+    /// <summary>Tells the user when the Base URL cannot work, instead of letting every translation fail later.</summary>
+    private bool CheckBaseUrl()
+    {
+        if (GetSelectedProvider(CbProvider) != "openai" || IsUsableBaseUrl(TxtBaseUrl.Text.Trim()))
+            return true;
+
+        TxtBaseUrl.Focus();
+        SetTestStatus("Base URL 要以 https:// 或 http:// 開頭", "ErrorBrush");
+        return false;
+    }
+
+    /// <summary>Empty stands for OpenAI itself. "localhost:11434/v1" is a valid URI too, but one with the scheme "localhost".</summary>
+    internal static bool IsUsableBaseUrl(string url) =>
+        url.Length == 0 || (Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.Scheme is "https" or "http");
 
     private async void TestConnection_Click(object sender, RoutedEventArgs e)
     {
+        if (!CheckBaseUrl())
+            return;
+
         _testCts?.Cancel();
         _testCts?.Dispose();
-        _testCts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        _testCts = new CancellationTokenSource(TestTimeout);
         var ct = _testCts.Token;
-
-        var infoBrush = (TryFindResource("TextSecondaryBrush") as System.Windows.Media.Brush)
-            ?? System.Windows.Media.Brushes.Gray;
-        var successBrush = (TryFindResource("SuccessBrush") as System.Windows.Media.Brush)
-            ?? System.Windows.Media.Brushes.SeaGreen;
-        var errorBrush = (TryFindResource("ErrorBrush") as System.Windows.Media.Brush)
-            ?? System.Windows.Media.Brushes.IndianRed;
-
-        if (RbLlm.IsChecked != true)
-        {
-            SetTestStatus("請先選 LLM 引擎", infoBrush);
-            return;
-        }
 
         var current = ReadCurrentSettings();
         var effectiveKey = SettingsService.GetEffectiveApiKey(current, current.LlmProvider);
         if (string.IsNullOrWhiteSpace(effectiveKey))
         {
-            SetTestStatus("請先輸入 API Key", infoBrush);
+            SetTestStatus("請先輸入 API Key", "TextSecondaryBrush");
             return;
         }
 
         var origContent = BtnTestConnection.Content;
         BtnTestConnection.IsEnabled = false;
         BtnTestConnection.Content = "測試中…";
-        SetTestStatus($"正在連線到 {current.LlmProvider}…", infoBrush);
+        SetTestStatus($"正在連線到 {SelectedProviderName}…", "TextSecondaryBrush");
 
         var stopwatch = Stopwatch.StartNew();
         try
@@ -528,25 +567,26 @@ public partial class SettingsWindow : Window
                 current.LlmProvider, effectiveKey, current.LlmModel,
                 current.LlmBaseUrl, current.LlmTemperature, current.LlmMaxTokens);
 
-            var result = await engine.TranslateAsync("你好", "en", ct);
+            var result = await engine.TranslateAsync("你好", "en", ct: ct);
             stopwatch.Stop();
 
             if (result.IsSuccess)
             {
-                SetTestStatus($"✓ 成功（{stopwatch.ElapsedMilliseconds} ms）", successBrush);
+                var next = RbLlm.IsChecked == true ? "" : "。要用它翻譯，請在最上面改選「AI 翻譯」再儲存";
+                SetTestStatus($"✓ 成功（{stopwatch.ElapsedMilliseconds} ms）{next}", "SuccessBrush");
             }
             else
             {
-                SetTestStatus(MapErrorMessage(result.ErrorKind, current.LlmProvider, result.ErrorMessage ?? ""), errorBrush);
+                SetTestStatus(DescribeFailure(result.ErrorKind, current, result.ErrorMessage), "ErrorBrush");
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            SetTestStatus("✗ 連線逾時（>8s），請檢查網路或 BaseUrl", errorBrush);
+            SetTestStatus(DescribeFailure(ErrorKind.Timeout, current), "ErrorBrush");
         }
         catch (Exception ex)
         {
-            SetTestStatus(MapErrorMessage(ErrorKind.Unknown, current.LlmProvider, ex.Message), errorBrush);
+            SetTestStatus(DescribeFailure(ErrorKind.Unknown, current, ex.GetType().Name), "ErrorBrush");
         }
         finally
         {
@@ -555,21 +595,23 @@ public partial class SettingsWindow : Window
         }
     }
 
-    private void SetTestStatus(string text, System.Windows.Media.Brush brush)
+    private void SetTestStatus(string text, string brushKey)
     {
         TxtTestStatus.Text = text;
-        TxtTestStatus.Foreground = brush;
+        TxtTestStatus.SetResourceReference(TextBlock.ForegroundProperty, brushKey);
+        TxtTestStatus.BringIntoView();
     }
 
-    private static string MapErrorMessage(ErrorKind kind, string provider, string raw) => kind switch
+    private static string DescribeFailure(ErrorKind kind, AppSettings settings, string? details = null)
     {
-        ErrorKind.ApiKey => "✗ API Key 無效或未授權，請確認 key 是否正確",
-        ErrorKind.RateLimit => "✗ 請求過於頻繁或額度已用盡（429），請稍候再試",
-        ErrorKind.Timeout => "✗ 連線逾時（>8s），請檢查網路或 BaseUrl",
-        ErrorKind.Network => $"✗ 網路連線失敗，請確認可連線到 {provider}",
-        _ => $"✗ 連線失敗：{Truncate(raw, 100)}",
-    };
-
-    private static string Truncate(string text, int max)
-        => string.IsNullOrEmpty(text) ? "" : (text.Length <= max ? text : text[..max]);
+        var hasOwnAddress = settings.LlmProvider == "openai" && settings.LlmBaseUrl.Length > 0;
+        var advice = kind switch
+        {
+            ErrorKind.Network or ErrorKind.Timeout => hasOwnAddress ? "，請檢查網路和 Base URL" : "，請檢查網路",
+            ErrorKind.Model => hasOwnAddress ? "，請檢查模型名稱和 Base URL" : "，請換一個",
+            ErrorKind.Unknown => $"（{details}）" + (hasOwnAddress ? "，請檢查模型名稱和 Base URL" : ""),
+            _ => "",
+        };
+        return "✗ " + ErrorTexts.Describe(kind, LlmModelCatalog.GetProviderName(settings.LlmProvider)) + advice;
+    }
 }

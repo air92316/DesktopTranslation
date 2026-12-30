@@ -42,20 +42,25 @@ public sealed class FakeTranslationEngine : ITranslationEngine
     }
 
     public Task<TranslationResult> TranslateAsync(
-        string text, string targetLanguage, CancellationToken ct = default)
+        string text,
+        string targetLanguage,
+        string sourceLanguage = LanguageDetector.Auto,
+        IProgress<string>? partial = null,
+        CancellationToken ct = default)
     {
         _callHistory.Add((text, targetLanguage));
 
         if (_exceptionToThrow is not null)
             throw _exceptionToThrow;
 
+        var detected = LanguageDetector.Detect(text).Code;
         if (_translations.TryGetValue(targetLanguage, out var translated))
-            return Task.FromResult(new TranslationResult(translated, "auto", true));
+            return Task.FromResult(new TranslationResult(translated, detected, true));
 
         if (_translations.TryGetValue("*", out var defaultTranslated))
-            return Task.FromResult(new TranslationResult(defaultTranslated, "auto", true));
+            return Task.FromResult(new TranslationResult(defaultTranslated, detected, true));
 
         return Task.FromResult(new TranslationResult(
-            $"[translated:{targetLanguage}]{text}", "auto", true));
+            $"[translated:{targetLanguage}]{text}", detected, true));
     }
 }

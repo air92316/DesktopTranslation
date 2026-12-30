@@ -7,31 +7,37 @@ using DesktopTranslation.Services;
 
 namespace DesktopTranslation.Tests.Services;
 
-public class GoogleTranslateEngineTests
+public class FreeTranslateEngineTests
 {
     private sealed class FakeFallbackTranslator : IFallbackTranslator
     {
         private readonly Func<string, string, Task<FallbackTranslation>> _translate;
         private readonly Func<string, bool> _supports;
+        private int _callCount;
 
         public string Name { get; }
-        public int CallCount { get; private set; }
+        public int MaxTextLength { get; }
+        public int CallCount => _callCount;
+        public string? LastSourceLanguage { get; private set; }
 
         public FakeFallbackTranslator(
             string name,
             Func<string, string, Task<FallbackTranslation>> translate,
-            Func<string, bool>? supports = null)
+            Func<string, bool>? supports = null,
+            int maxTextLength = 5000)
         {
             Name = name;
             _translate = translate;
             _supports = supports ?? (_ => true);
+            MaxTextLength = maxTextLength;
         }
 
         public bool SupportsLanguage(string languageCode) => _supports(languageCode);
 
-        public Task<FallbackTranslation> TranslateAsync(string text, string targetLanguage)
+        public Task<FallbackTranslation> TranslateAsync(string text, string targetLanguage, string? sourceLanguage)
         {
-            CallCount++;
+            Interlocked.Increment(ref _callCount);
+            LastSourceLanguage = sourceLanguage;
             return _translate(text, targetLanguage);
         }
     }
@@ -53,7 +59,7 @@ public class GoogleTranslateEngineTests
     {
         var google = Succeeding("Google", "你好");
         var bing = Succeeding("Bing", "哈囉");
-        var engine = new GoogleTranslateEngine(new IFallbackTranslator[] { google, bing });
+        var engine = new FreeTranslateEngine(new IFallbackTranslator[] { google, bing });
 
         var result = await engine.TranslateAsync("hello", "zh-TW");
 
@@ -69,7 +75,7 @@ public class GoogleTranslateEngineTests
     {
         var google = Failing("Google", RateLimited());
         var bing = Succeeding("Bing", "哈囉");
-        var engine = new GoogleTranslateEngine(new IFallbackTranslator[] { google, bing });
+        var engine = new FreeTranslateEngine(new IFallbackTranslator[] { google, bing });
 
         var result = await engine.TranslateAsync("hello", "zh-TW");
 
@@ -82,7 +88,7 @@ public class GoogleTranslateEngineTests
     [Fact]
     public async Task AllTranslatorsRateLimited_ReturnsRateLimitError()
     {
-        var engine = new GoogleTranslateEngine(new IFallbackTranslator[]
+        var engine = new FreeTranslateEngine(new IFallbackTranslator[]
         {
             Failing("Google", RateLimited()),
             Failing("Bing", RateLimited()),
@@ -97,7 +103,7 @@ public class GoogleTranslateEngineTests
     [Fact]
     public async Task AllTranslatorsNetworkDown_ReturnsNetworkError()
     {
-        var engine = new GoogleTranslateEngine(new IFallbackTranslator[]
+        var engine = new FreeTranslateEngine(new IFallbackTranslator[]
         {
             Failing("Google", NetworkDown()),
             Failing("Bing", NetworkDown()),
@@ -112,7 +118,7 @@ public class GoogleTranslateEngineTests
     [Fact]
     public async Task MixedRateLimitAndOtherFailures_ReportsRateLimit()
     {
-        var engine = new GoogleTranslateEngine(new IFallbackTranslator[]
+        var engine = new FreeTranslateEngine(new IFallbackTranslator[]
         {
             Failing("Google", RateLimited()),
             Failing("Bing", new InvalidOperationException("parse error")),
@@ -132,7 +138,7 @@ public class GoogleTranslateEngineTests
             (_, _) => Task.FromResult(new FallbackTranslation("should not be used", "en")),
             supports: _ => false);
         var bing = Succeeding("Bing", "哈囉");
-        var engine = new GoogleTranslateEngine(new IFallbackTranslator[] { yandex, bing });
+        var engine = new FreeTranslateEngine(new IFallbackTranslator[] { yandex, bing });
 
         var result = await engine.TranslateAsync("hello", "zh-TW");
 
@@ -144,7 +150,7 @@ public class GoogleTranslateEngineTests
     [Fact]
     public async Task NoTranslatorSupportsLanguage_ReturnsUnknownError()
     {
-        var engine = new GoogleTranslateEngine(new IFallbackTranslator[]
+        var engine = new FreeTranslateEngine(new IFallbackTranslator[]
         {
             new FakeFallbackTranslator("Google",
                 (_, _) => Task.FromResult(new FallbackTranslation("x", "en")),
@@ -167,10 +173,10 @@ public class GoogleTranslateEngineTests
             return Task.FromException<FallbackTranslation>(RateLimited());
         });
         var bing = Succeeding("Bing", "哈囉");
-        var engine = new GoogleTranslateEngine(new IFallbackTranslator[] { google, bing });
+        var engine = new FreeTranslateEngine(new IFallbackTranslator[] { google, bing });
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(
-            () => engine.TranslateAsync("hello", "zh-TW", cts.Token));
+            () => engine.TranslateAsync("hello", "zh-TW", ct: cts.Token));
 
         Assert.Equal(0, bing.CallCount);
     }
@@ -179,7 +185,7 @@ public class GoogleTranslateEngineTests
     public async Task EmptyText_ReturnsErrorWithoutCallingChain()
     {
         var google = Succeeding("Google", "x");
-        var engine = new GoogleTranslateEngine(new IFallbackTranslator[] { google });
+        var engine = new FreeTranslateEngine(new IFallbackTranslator[] { google });
 
         var result = await engine.TranslateAsync("   ", "zh-TW");
 
@@ -192,7 +198,7 @@ public class GoogleTranslateEngineTests
     {
         var google = new FakeFallbackTranslator("Google",
             (_, _) => Task.FromResult(new FallbackTranslation("你好", null)));
-        var engine = new GoogleTranslateEngine(new IFallbackTranslator[] { google });
+        var engine = new FreeTranslateEngine(new IFallbackTranslator[] { google });
 
         var result = await engine.TranslateAsync("hello", "zh-TW");
 
@@ -200,14 +206,11 @@ public class GoogleTranslateEngineTests
     }
 
     [Fact]
-    public void DefaultConstructor_BuildsFiveServiceChain()
+    public void DefaultChain_AsksMicrosoftFirstAndHasFourServicesToFallBackOn()
     {
-        var engine = new GoogleTranslateEngine();
-
-        var names = engine.ChainServiceNames;
         Assert.Equal(
-            new[] { "GoogleTranslator", "GoogleTranslator2", "MicrosoftTranslator", "BingTranslator", "YandexTranslator" },
-            names);
+            new[] { "Microsoft", "Google", "Google", "Bing", "Yandex" },
+            new FreeTranslateEngine().ChainServiceNames);
     }
 
     [Fact]
@@ -216,18 +219,98 @@ public class GoogleTranslateEngineTests
         var neverCompletes = new TaskCompletionSource<FallbackTranslation>();
         var google = new FakeFallbackTranslator("Google", (_, _) => neverCompletes.Task);
         var bing = Succeeding("Bing", "哈囉");
-        var engine = new GoogleTranslateEngine(new IFallbackTranslator[] { google, bing });
+        var engine = new FreeTranslateEngine(new IFallbackTranslator[] { google, bing });
 
         using var cts = new CancellationTokenSource();
         cts.CancelAfter(TimeSpan.FromMilliseconds(100));
 
         var stopwatch = Stopwatch.StartNew();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(
-            () => engine.TranslateAsync("hello", "zh-TW", cts.Token));
+            () => engine.TranslateAsync("hello", "zh-TW", ct: cts.Token));
         stopwatch.Stop();
 
         Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(2),
             $"Expected cancellation to abort within 2s, took {stopwatch.Elapsed}");
         Assert.Equal(0, bing.CallCount);
+    }
+
+    [Fact]
+    public async Task SlowService_NextOneIsAskedAsWell_AndTheFirstAnswerWins()
+    {
+        var hanging = new FakeFallbackTranslator("Microsoft", (_, _) => new TaskCompletionSource<FallbackTranslation>().Task);
+        var google = Succeeding("Google", "你好");
+        var engine = new FreeTranslateEngine(new[] { hanging, google }, slowServiceDelay: TimeSpan.FromMilliseconds(50));
+
+        var result = await engine.TranslateAsync("hello", "zh-TW");
+
+        Assert.Equal("你好", result.TranslatedText);
+        Assert.Equal("Google", result.ServedBy);
+    }
+
+    [Fact]
+    public async Task SlowService_StillWins_WhenTheOnesAskedAfterItFail()
+    {
+        var slow = new FakeFallbackTranslator("Microsoft", async (_, _) =>
+        {
+            await Task.Delay(300);
+            return new FallbackTranslation("你好", "en");
+        });
+        var engine = new FreeTranslateEngine(
+            new[] { slow, Failing("Google", RateLimited()) }, slowServiceDelay: TimeSpan.FromMilliseconds(50));
+
+        var result = await engine.TranslateAsync("hello", "zh-TW");
+
+        Assert.True(result.IsSuccess);
+        Assert.Equal("Microsoft", result.ServedBy);
+    }
+
+    [Fact]
+    public async Task TextOverTheServiceLimit_IsSentInPieces_AndComesBackCompleteAndInOrder()
+    {
+        var service = new FakeFallbackTranslator("Microsoft", async (text, _) =>
+        {
+            Assert.InRange(text.Length, 1, 100);
+            await Task.Delay(Random.Shared.Next(20)); // pieces finish in any order
+            return new FallbackTranslation(text.ToUpperInvariant(), "de");
+        }, maxTextLength: 100);
+        var original = string.Join("\n", Enumerable.Range(1, 60).Select(i => $"satz nummer {i} endet hier. und noch einer!"));
+
+        var result = await new FreeTranslateEngine(new[] { service }).TranslateAsync(original, "en");
+
+        Assert.Equal(original.ToUpperInvariant(), result.TranslatedText);
+    }
+
+    [Fact]
+    public async Task OnePieceFails_TheNextServiceTranslatesTheWholeText()
+    {
+        var microsoft = new FakeFallbackTranslator("Microsoft", (text, _) => text.Contains("zwei")
+            ? Task.FromException<FallbackTranslation>(RateLimited())
+            : Task.FromResult(new FallbackTranslation("half", "de")), maxTextLength: 10);
+        var google = Succeeding("Google", "one two");
+
+        var result = await new FreeTranslateEngine(new[] { microsoft, google }).TranslateAsync("eins eins\nzwei zwei", "en");
+
+        Assert.Equal("one two", result.TranslatedText);
+    }
+
+    [Fact]
+    public async Task LongChineseText_GetsASpaceBetweenTheTranslatedPieces()
+    {
+        var service = new FakeFallbackTranslator("Microsoft",
+            (text, _) => Task.FromResult(new FallbackTranslation($"{text.Length} characters.", "zh-TW")), maxTextLength: 10);
+
+        var result = await new FreeTranslateEngine(new[] { service }).TranslateAsync("一二三四五六七。一二三四。", "en");
+
+        Assert.Equal("8 characters. 5 characters.", result.TranslatedText);
+    }
+
+    [Fact]
+    public async Task ChosenSourceLanguage_ReachesTheService()
+    {
+        var service = Succeeding("Microsoft", "東京");
+
+        await new FreeTranslateEngine(new[] { service }).TranslateAsync("東京", "zh-TW", "ja");
+
+        Assert.Equal("ja", service.LastSourceLanguage);
     }
 }

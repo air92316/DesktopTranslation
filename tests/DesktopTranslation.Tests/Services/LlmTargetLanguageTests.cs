@@ -1,3 +1,4 @@
+using DesktopTranslation.Models;
 using DesktopTranslation.Services.Llm;
 
 namespace DesktopTranslation.Tests.Services;
@@ -28,6 +29,15 @@ public class LlmTargetLanguageTests
 
         Assert.StartsWith(expectedName, name);
         Assert.Contains(code, name); // keep the ISO code in the prompt to disambiguate zh-TW vs zh-CN
+    }
+
+    [Fact]
+    public void GetTargetLanguageName_KnowsEveryLanguageTheWindowOffers()
+    {
+        var withoutName = LanguageOptions.All
+            .Where(language => LlmTranslateEngine.GetTargetLanguageName(language.Code) == LlmTranslateEngine.GetTargetLanguageName("xx").Replace("xx", language.Code));
+
+        Assert.Empty(withoutName);
     }
 
     [Theory]

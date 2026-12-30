@@ -1,5 +1,6 @@
 namespace DesktopTranslation.Models;
 
+/// <param name="Engine">The service that translated it, as shown to the user (e.g. "Microsoft", "Claude").</param>
 public record TranslationHistoryEntry(
     string SourceText,
     string TranslatedText,
@@ -24,13 +25,4 @@ public record TranslationHistoryEntry(
                 : local.ToString("MM/dd HH:mm");
         }
     }
-
-    // Display-friendly engine name (title-case / all-caps for acronyms).
-    public string EngineDisplay => Engine switch
-    {
-        "google" => "Google",
-        "llm" => "LLM",
-        null or "" => "",
-        _ => char.ToUpperInvariant(Engine[0]) + Engine[1..]
-    };
 }

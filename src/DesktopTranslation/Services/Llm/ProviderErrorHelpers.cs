@@ -10,13 +10,20 @@ internal static class ProviderErrorHelpers
 {
     public static ErrorKind Classify(Exception exception, CancellationToken ct)
     {
-        if (HasStatusCode(exception, HttpStatusCode.Unauthorized))
-            return ErrorKind.ApiKey;
+        if (exception is LlmRefusedException)
+            return ErrorKind.Refused;
 
-        if (HasStatusCode(exception, (HttpStatusCode)429))
-            return ErrorKind.RateLimit;
+        switch (FindStatusCode(exception))
+        {
+            case 401: return ErrorKind.ApiKey;
+            case 402: return ErrorKind.Quota;
+            case 404: return ErrorKind.Model;
+            case 408: return ErrorKind.Timeout;
+            case 429: return ErrorKind.RateLimit;
+            case >= 500: return ErrorKind.Busy;
+        }
 
-        if (exception is TaskCanceledException && !ct.IsCancellationRequested)
+        if (exception is TaskCanceledException or TimeoutException && !ct.IsCancellationRequested)
             return ErrorKind.Timeout;
 
         if (exception is HttpRequestException || ContainsSocketException(exception))
@@ -36,16 +43,18 @@ internal static class ProviderErrorHelpers
         return false;
     }
 
-    public static bool HasStatusCode(Exception exception, HttpStatusCode expectedStatusCode)
+    public static bool HasStatusCode(Exception exception, HttpStatusCode expectedStatusCode) =>
+        FindStatusCode(exception) == (int)expectedStatusCode;
+
+    internal static int? FindStatusCode(Exception exception)
     {
         for (var current = exception; current is not null; current = current.InnerException)
         {
-            var statusCode = GetStatusCodeValue(current);
-            if (statusCode == (int)expectedStatusCode)
-                return true;
+            if (GetStatusCodeValue(current) is { } status and not 0)
+                return status;
         }
 
-        return false;
+        return null;
     }
 
     private static int? GetStatusCodeValue(Exception exception)

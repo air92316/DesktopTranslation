@@ -50,6 +50,20 @@ public class SettingsServiceTests : IDisposable
     }
 
     [Fact]
+    public void Load_FileInUse_ReturnsTheLastKnownSettings()
+    {
+        _service.Save(new AppSettings { Engine = "llm", ClaudeApiKey = "my-key" });
+
+        // An antivirus or a backup reads the file. Defaults would look as if the key were gone.
+        using var otherProgram = new FileStream(
+            Path.Combine(_tempDir, "settings.json"), FileMode.Open, FileAccess.Read, FileShare.None);
+        var settings = _service.Load();
+
+        Assert.Equal("llm", settings.Engine);
+        Assert.Equal("my-key", settings.ClaudeApiKey);
+    }
+
+    [Fact]
     public void Load_PartialJson_FillsDefaults()
     {
         File.WriteAllText(
@@ -78,5 +92,65 @@ public class SettingsServiceTests : IDisposable
 
         var loaded = _service.Load();
         Assert.Equal("llm", loaded.Engine);
+    }
+
+    [Fact]
+    public void Update_KeepsWhatAnotherWindowSavedInTheMeantime()
+    {
+        _service.Save(new AppSettings { ClaudeApiKey = "key", Theme = "dark" });
+
+        _service.Update(settings => settings with { WindowX = 42 });
+
+        var loaded = _service.Load();
+        Assert.Equal(42, loaded.WindowX);
+        Assert.Equal("key", loaded.ClaudeApiKey);
+        Assert.Equal("dark", loaded.Theme);
+    }
+
+    [Fact]
+    public void Update_WhileTheFileIsUnreadable_DoesNotReplaceItWithDefaults()
+    {
+        _service.Save(new AppSettings { ClaudeApiKey = "key" });
+        var path = Path.Combine(_tempDir, "settings.json");
+        var changedFromDefaults = false;
+
+        // Some other program (backup, virus scanner) holds the file at the moment it is read, but no longer when it is written.
+        var holder = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None);
+        _service.Remember(settings =>
+        {
+            changedFromDefaults = true;
+            holder.Dispose();
+            return settings with { WindowX = 42 };
+        });
+        holder.Dispose();
+
+        Assert.False(changedFromDefaults);
+        Assert.Equal("key", _service.Load().ClaudeApiKey);
+    }
+
+    [Theory]
+    [InlineData("ja", "ja")]
+    [InlineData("zh-TW", "en")] // Chinese to Chinese would show the same text again
+    [InlineData("zh-CN", "en")]
+    [InlineData("klingon", "en")]
+    [InlineData(null, "en")]
+    public void ChineseTargetLanguage_IsAlwaysOneThatChineseCanBeTranslatedTo(string? stored, string expected)
+    {
+        _service.Save(new AppSettings { ChineseTargetLanguage = stored! });
+
+        Assert.Equal(expected, _service.Load().ChineseTargetLanguage);
+    }
+
+    [Theory]
+    [InlineData(0, 0)] // automatic
+    [InlineData(-1, 0)]
+    [InlineData(1.3, 1.3)]
+    [InlineData(0.1, 0.8)]
+    [InlineData(50, 2.5)]
+    public void UiScale_StaysReadable(double stored, double expected)
+    {
+        _service.Save(new AppSettings { UiScale = stored });
+
+        Assert.Equal(expected, _service.Load().UiScale);
     }
 }

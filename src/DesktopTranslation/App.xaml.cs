@@ -1,110 +1,96 @@
-using System.Diagnostics;
+using System.IO;
 using System.Net.Http;
 using System.Windows;
+using System.Windows.Threading;
 using DesktopTranslation.Helpers;
 using DesktopTranslation.Models;
 using DesktopTranslation.Services;
 using DesktopTranslation.Services.Llm;
 using DesktopTranslation.Views;
+using Microsoft.Win32;
 
 namespace DesktopTranslation;
 
 public partial class App : System.Windows.Application
 {
+    private const string ShowSignalName = @"Local\DesktopTranslation.Show";
+    private static readonly TimeSpan FirstUpdateCheckDelay = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan UpdateCheckInterval = TimeSpan.FromHours(1);
+
+    private readonly ClipboardService _clipboardService = new();
+    private readonly TranslationService _translationService = new();
+    private readonly TtsService _ttsService = new();
+    private readonly UpdateService _updateService = new();
     private SettingsService _settingsService = null!;
-    private HotkeyService _hotkeyService = null!;
-    private ClipboardService _clipboardService = null!;
-    private TranslationService _translationService = null!;
-    private TtsService _ttsService = null!;
     private HistoryService _historyService = null!;
-    private TrayIconManager _trayIconManager = null!;
-    private UpdateService _updateService = null!;
+    private HotkeyService? _hotkeyService;
+    private TrayIconManager? _trayIconManager;
+    private EventWaitHandle? _showSignal;
     private TranslationWindow? _translationWindow;
+    private SettingsWindow? _settingsWindow;
     private UpdateNotificationWindow? _updateWindow;
     private bool _updateCheckInProgress;
-    private AppSettings _settings = null!;
+    private bool? _isDarkTheme;
 
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
 
         // Global exception handlers
-        DispatcherUnhandledException += (s, args) =>
+        DispatcherUnhandledException += (_, args) =>
         {
-            Debug.WriteLine($"[UNHANDLED UI] {args.Exception}");
+            AppLog.Crash("ui", args.Exception);
             args.Handled = true;
         };
-        AppDomain.CurrentDomain.UnhandledException += (s, args) =>
-        {
-            Debug.WriteLine($"[UNHANDLED] {args.ExceptionObject}");
-        };
+        AppDomain.CurrentDomain.UnhandledException += (_, args) => AppLog.Crash("background", args.ExceptionObject);
 
         try
         {
-            Debug.WriteLine("[STARTUP] Initializing...");
-
-            // Initialize services
-            _settingsService = new SettingsService();
-            _settings = _settingsService.Load();
-            Debug.WriteLine($"[STARTUP] Settings loaded. Engine={_settings.Engine}, Theme={_settings.Theme}");
-
-            // Apply theme at app level
-            ApplyAppTheme(_settings.Theme);
-            Debug.WriteLine("[STARTUP] Theme applied");
-
-            _clipboardService = new ClipboardService();
-            _historyService = new HistoryService();
-            _ttsService = new TtsService();
-            _ttsService.SetSpeed(_settings.TtsSpeed);
-
-            // Translation engines
-            _translationService = new TranslationService();
-            _translationService.RegisterEngine("google", new GoogleTranslateEngine());
-
-            var startupEffectiveKey = SettingsService.GetEffectiveApiKey(_settings, _settings.LlmProvider);
-            if (!string.IsNullOrEmpty(startupEffectiveKey))
+            if (!IsFirstInstance())
             {
-                _translationService.RegisterEngine("llm",
-                    new LlmTranslateEngine(
-                        _settings.LlmProvider,
-                        startupEffectiveKey,
-                        _settings.LlmModel,
-                        _settings.LlmBaseUrl,
-                        _settings.LlmTemperature,
-                        _settings.LlmMaxTokens));
+                Shutdown();
+                return;
             }
 
-            _translationService.SetEngine(_settings.Engine);
-            Debug.WriteLine("[STARTUP] Translation services ready");
+            _settingsService = new SettingsService();
+            AppLog.Start(_settingsService.DataDirectory);
+            var settings = _settingsService.Load();
+
+            // Apply theme at app level
+            ApplyAppTheme(settings.Theme);
+            SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
+
+            _historyService = new HistoryService(filePath: Path.Combine(_settingsService.DataDirectory, "history.dat"));
+            _ttsService.SetSpeed(settings.TtsSpeed);
+
+            // Translation engines
+            _translationService.RegisterEngine(TranslationService.FreeEngineKey, new FreeTranslateEngine());
+            ConfigureLlm(settings);
+            _translationService.SetEngine(settings.Engine);
 
             // Hotkey service
-            _hotkeyService = new HotkeyService(_settings.DoubleTapInterval);
+            _hotkeyService = new HotkeyService(settings.DoubleTapInterval);
             _hotkeyService.DoubleCopyDetected += OnDoubleCopyDetected;
             _hotkeyService.Start();
-            Debug.WriteLine("[STARTUP] Hotkey service started");
 
-            // Update service
-            _updateService = new UpdateService();
             _updateService.CleanupOldInstallers();
-            Debug.WriteLine("[STARTUP] Update service ready");
 
             // Sync auto-start registry with settings (fixes stale/missing entries)
-            AutoStartService.SyncRegistry(_settings.AutoStart);
+            AutoStartService.SyncRegistry(settings.AutoStart);
 
             // Tray icon
             _trayIconManager = new TrayIconManager(
-                onShowWindow: ShowTranslationWindow,
-                onOpenSettings: OpenSettings,
+                onToggleWindow: () => GetTranslationWindow().ToggleVisibility(),
+                onShowWindow: () => GetTranslationWindow().ShowInFront(),
+                onOpenSettings: () => OpenSettings(),
                 onSwitchEngine: SwitchEngine,
                 onToggleAutoStart: ToggleAutoStart,
                 onCheckUpdate: CheckForUpdateManual,
-                onExit: ExitApp,
-                autoStartEnabled: _settings.AutoStart,
-                currentEngine: _settings.Engine);
-            Debug.WriteLine("[STARTUP] Tray icon created");
+                onExit: Shutdown);
+            UpdateTrayMenu();
 
             // Create a hidden window to keep the WPF message pump alive.
-            // Without this, WH_KEYBOARD_LL hooks and tray icon clicks won't work
+            // Without this, tray icon clicks won't work
             // because the Dispatcher has no window to pump messages for.
             var hiddenWindow = new Window
             {
@@ -117,200 +103,209 @@ public partial class App : System.Windows.Application
             hiddenWindow.Show();
             hiddenWindow.Hide();
             MainWindow = hiddenWindow;
-            Debug.WriteLine("[STARTUP] Hidden message pump window created — app is ready!");
 
-            // Background update check
-            if (_settings.AutoUpdateEnabled)
-            {
-                _ = Task.Run(async () =>
-                {
-                    await Task.Delay(TimeSpan.FromSeconds(5));
-                    await Dispatcher.InvokeAsync(() => CheckForUpdateInBackground());
-                });
-            }
+            // Building the window takes a moment, so do it before the first translation asks for it.
+            Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, () => GetTranslationWindow());
+            CheckForUpdatesRegularly();
+            AppLog.Info("app", $"v{GetCurrentVersion()} started, engine {_translationService.CurrentEngineName}");
         }
         catch (Exception ex)
         {
-            Debug.WriteLine($"[STARTUP FATAL] {ex}");
+            AppLog.Crash("startup", ex);
             System.Windows.MessageBox.Show($"啟動失敗：{ex.Message}", "DesktopTranslation 錯誤",
                 MessageBoxButton.OK, MessageBoxImage.Error);
             Shutdown(1);
         }
     }
 
-    private void OnDoubleCopyDetected()
+    /// <summary>
+    /// Two running copies would answer every Ctrl+C twice. A second start (the user double-clicked the icon again)
+    /// only makes the first one show its window.
+    /// </summary>
+    private bool IsFirstInstance()
     {
-        var text = _clipboardService.GetText();
-        if (string.IsNullOrWhiteSpace(text))
-            return;
+        bool isFirst;
+        try
+        {
+            _showSignal = new EventWaitHandle(false, EventResetMode.AutoReset, ShowSignalName, out isFirst);
+        }
+        catch (UnauthorizedAccessException) // Windows keeps us away from a program that runs as administrator
+        {
+            System.Windows.MessageBox.Show(
+                "DesktopTranslation 已經以系統管理員身分在執行了，請點工作列右下角的圖示開啟。",
+                "DesktopTranslation", MessageBoxButton.OK, MessageBoxImage.Information);
+            return false;
+        }
 
-        var targetLanguage = LanguageDetector.GetTargetLanguage(text);
-        EnsureTranslationWindow();
-        _translationWindow!.ShowWithTranslation(text, targetLanguage);
+        if (!isFirst)
+        {
+            _showSignal.Set();
+            return false;
+        }
+
+        ThreadPool.RegisterWaitForSingleObject(
+            _showSignal,
+            (_, _) => Dispatcher.BeginInvoke(() => GetTranslationWindow().ShowInFront()),
+            state: null, Timeout.Infinite, executeOnlyOnce: false);
+        return true;
     }
 
-    private void ShowTranslationWindow()
+    // ── Translating copied text ──────────────────────────────────────
+
+    /// <summary>Runs on the keyboard hook's thread, which must not wait for anything.</summary>
+    private void OnDoubleCopyDetected(uint clipboardBefore) =>
+        Dispatcher.BeginInvoke(() => TranslateCopiedText(clipboardBefore));
+
+    private async void TranslateCopiedText(uint clipboardBefore)
     {
-        EnsureTranslationWindow();
-
-        if (_translationWindow!.IsVisible && _translationWindow.Opacity > 0.5)
+        try
         {
-            // Window is fully visible — hide it
-            _translationWindow.HideWindow();
+            if (IsCopyingFromOwnWindow())
+                return;
+
+            var text = await _clipboardService.WaitForCopiedTextAsync(clipboardBefore);
+            if (!string.IsNullOrWhiteSpace(text))
+                GetTranslationWindow().ShowWithTranslation(text);
         }
-        else
+        catch (Exception ex)
         {
-            // Window is hidden or fading out — show it
-            _translationWindow.Opacity = 1;
-            _translationWindow.Show();
-            _translationWindow.Activate();
-
-            try
-            {
-                var fadeIn = (System.Windows.Media.Animation.Storyboard)
-                    _translationWindow.FindResource("FadeInStoryboard");
-                fadeIn.Begin(_translationWindow);
-            }
-            catch { /* animation not critical */ }
+            AppLog.Crash("double copy", ex);
         }
     }
 
-    private void EnsureTranslationWindow()
+    /// <summary>
+    /// In our own windows Ctrl+C takes the translation somewhere else and must not translate it back.
+    /// Selected words are different: whoever copies those twice wants them translated.
+    /// </summary>
+    private bool IsCopyingFromOwnWindow() =>
+        Windows.OfType<Window>().Any(window => window.IsActive)
+        && _translationWindow is not { IsActive: true, HasSelection: true };
+
+    private TranslationWindow GetTranslationWindow() =>
+        _translationWindow ??= new TranslationWindow(_translationService, _ttsService, _historyService, _settingsService);
+
+    // ── Settings ─────────────────────────────────────────────────────
+
+    /// <param name="selectLlm">The user asked for the LLM, which only lacks an API key.</param>
+    public void OpenSettings(bool selectLlm = false)
     {
-        if (_translationWindow == null)
+        if (_settingsWindow is null)
         {
-            _translationWindow = new TranslationWindow(
-                _translationService, _ttsService, _historyService, _settingsService);
+            _settingsWindow = new SettingsWindow(_settingsService, OnSettingsApplied);
+            _settingsWindow.Closed += (_, _) => _settingsWindow = null;
+            // Or it would open behind that window, which stays on top. A minimized owner would hide it, though.
+            if (_translationWindow is { IsVisible: true, WindowState: not WindowState.Minimized })
+                _settingsWindow.Owner = _translationWindow;
+            _settingsWindow.Show();
         }
+
+        WindowPlacement.TakeFocus(_settingsWindow);
+        if (selectLlm)
+            _settingsWindow.SelectLlm();
     }
 
-    public void OpenSettings()
+    private void OnSettingsApplied(AppSettings settings)
     {
-        var settingsWindow = new SettingsWindow(_settingsService, OnSettingsApplied);
-        settingsWindow.ShowDialog();
-    }
-
-    private void OnSettingsApplied(AppSettings newSettings)
-    {
-        _settings = newSettings;
-
-        // Update hotkey interval
-        _hotkeyService.UpdateInterval(newSettings.DoubleTapInterval);
-
-        // Update TTS speed
-        _ttsService.SetSpeed(newSettings.TtsSpeed);
-
-        // Update LLM engine if API key changed; drop it entirely when the key was cleared
-        // so a stale client with the old key can never be selected again.
-        var effectiveKey = SettingsService.GetEffectiveApiKey(newSettings, newSettings.LlmProvider);
-        if (!string.IsNullOrEmpty(effectiveKey))
-        {
-            _translationService.RegisterEngine("llm",
-                new LlmTranslateEngine(
-                    newSettings.LlmProvider,
-                    effectiveKey,
-                    newSettings.LlmModel,
-                    newSettings.LlmBaseUrl,
-                    newSettings.LlmTemperature,
-                    newSettings.LlmMaxTokens));
-        }
-        else
-        {
-            _translationService.UnregisterEngine("llm");
-        }
-        _translationService.SetEngine(newSettings.Engine);
+        _hotkeyService?.UpdateInterval(settings.DoubleTapInterval);
+        _ttsService.SetSpeed(settings.TtsSpeed);
+        ConfigureLlm(settings);
+        _translationService.SetEngine(settings.Engine);
 
         // Update theme at app level (affects all windows via DynamicResource)
-        ApplyAppTheme(newSettings.Theme);
-
-        // Update tray menu with the engine actually in use (LLM may have been unavailable)
-        _trayIconManager.UpdateMenu(newSettings.AutoStart, _translationService.CurrentEngineName);
-
-        // Refresh LLM availability in translation window
-        _translationWindow?.RefreshLlmAvailability();
+        ApplyAppTheme(settings.Theme);
+        UpdateTrayMenu();
+        _translationWindow?.OnEngineChanged();
     }
 
-    private void SwitchEngine(string engine)
+    /// <summary>Without a key the engine is dropped, so that a client with the old key can never be used again.</summary>
+    private void ConfigureLlm(AppSettings settings)
+    {
+        var apiKey = SettingsService.GetEffectiveApiKey(settings, settings.LlmProvider);
+        if (string.IsNullOrWhiteSpace(apiKey))
+        {
+            _translationService.UnregisterEngine(TranslationService.LlmEngineKey);
+            return;
+        }
+
+        _translationService.RegisterEngine(TranslationService.LlmEngineKey, new LlmTranslateEngine(
+            settings.LlmProvider,
+            apiKey,
+            settings.LlmModel,
+            settings.LlmBaseUrl,
+            settings.LlmTemperature,
+            settings.LlmMaxTokens));
+    }
+
+    /// <summary>For the tray menu and the buttons in the window.</summary>
+    public void SwitchEngine(string engine)
     {
         _translationService.SetEngine(engine);
-        // SetEngine is a no-op when the engine isn't registered (LLM without an API key):
-        // persist and display what is really active so settings, tray and window never disagree.
-        var actualEngine = _translationService.CurrentEngineName;
-        var settings = _settingsService.Load();
-        _settingsService.Save(settings with { Engine = actualEngine });
-        _trayIconManager.UpdateMenu(settings.AutoStart, actualEngine);
-        _translationWindow?.RefreshLlmAvailability();
+        if (_translationService.CurrentEngineName != engine)
+        {
+            OpenSettings(selectLlm: true);
+            return;
+        }
+
+        _settingsService.Remember(settings => settings with { Engine = engine });
+        UpdateTrayMenu();
+        _translationWindow?.OnEngineChanged();
     }
 
     private void ToggleAutoStart(bool enabled)
     {
         AutoStartService.SetEnabled(enabled);
+        _settingsService.Remember(settings => settings with { AutoStart = enabled });
+        UpdateTrayMenu();
+    }
+
+    /// <summary>Shows the engine actually in use, which is the free one while the LLM has no key.</summary>
+    private void UpdateTrayMenu()
+    {
         var settings = _settingsService.Load();
-        _settingsService.Save(settings with { AutoStart = enabled });
-        _trayIconManager.UpdateMenu(enabled, settings.Engine);
+        _trayIconManager?.UpdateMenu(
+            settings.AutoStart,
+            _translationService.CurrentEngineName,
+            LlmModelCatalog.GetProviderName(settings.LlmProvider));
     }
 
-    private void ExitApp()
+    // ── Updates ──────────────────────────────────────────────────────
+
+    /// <summary>The program runs for weeks where the computer only sleeps, so checking at the start is not enough.</summary>
+    private async void CheckForUpdatesRegularly()
     {
-        // Save window position if visible
-        if (_translationWindow?.IsVisible == true)
+        await Task.Delay(FirstUpdateCheckDelay);
+        while (true)
         {
-            _translationWindow.HideWindow();
+            await CheckForUpdateInBackgroundAsync();
+            await Task.Delay(UpdateCheckInterval);
         }
-
-        // Disposal happens in OnExit — just trigger shutdown
-        Shutdown();
     }
 
-    private async void CheckForUpdateInBackground()
+    private async Task CheckForUpdateInBackgroundAsync()
     {
+        if (_updateCheckInProgress)
+            return;
+        _updateCheckInProgress = true;
+
         try
         {
-            if (_updateCheckInProgress)
-            {
-                Debug.WriteLine("[UPDATE] Check already in progress, skipping");
-                return;
-            }
-            _updateCheckInProgress = true;
-
             var settings = _settingsService.Load();
             var elapsed = DateTime.Now - settings.LastUpdateCheck;
-            if (elapsed.TotalHours < settings.UpdateCheckIntervalHours)
-            {
-                Debug.WriteLine("[UPDATE] Skipped — last check was too recent");
+            if (!settings.AutoUpdateEnabled || elapsed.TotalHours < settings.UpdateCheckIntervalHours)
                 return;
-            }
 
-            var currentVersion = GetCurrentVersion();
-            var updateInfo = await _updateService.CheckForUpdateAsync(currentVersion);
-
-            _settingsService.Save(settings with { LastUpdateCheck = DateTime.Now });
-
-            if (updateInfo is null)
-            {
-                Debug.WriteLine("[UPDATE] Already up to date");
-                return;
-            }
+            var updateInfo = await _updateService.CheckForUpdateAsync(GetCurrentVersion());
+            _settingsService.Remember(current => current with { LastUpdateCheck = DateTime.Now });
 
             // Skip if user chose to skip this version
-            var latestSettings = _settingsService.Load();
-            var skippedTag = latestSettings.SkippedVersion.TrimStart('v', 'V');
-            var newTag = updateInfo.Version.TrimStart('v', 'V');
-            if (string.Equals(skippedTag, newTag, StringComparison.OrdinalIgnoreCase))
-            {
-                Debug.WriteLine($"[UPDATE] Version {updateInfo.Version} is skipped by user");
+            if (updateInfo is null || IsSameVersion(settings.SkippedVersion, updateInfo.Version))
                 return;
-            }
 
-            if (_updateWindow?.IsVisible == true)
-                return;
-            _updateWindow = new UpdateNotificationWindow(_updateService, updateInfo, _settingsService);
-            _updateWindow.Closed += (_, _) => _updateWindow = null;
-            _updateWindow.Show();
+            ShowUpdateWindow(updateInfo, wasAskedFor: false);
         }
         catch (Exception ex)
         {
-            Debug.WriteLine($"[UPDATE] Background check failed: {ex.Message}");
+            AppLog.Warn("update", "background check failed", ex);
         }
         finally
         {
@@ -330,11 +325,8 @@ public partial class App : System.Windows.Application
 
         try
         {
-            var currentVersion = GetCurrentVersion();
-            var updateInfo = await _updateService.CheckForUpdateAsync(currentVersion);
-
-            var settings = _settingsService.Load();
-            _settingsService.Save(settings with { LastUpdateCheck = DateTime.Now });
+            var updateInfo = await _updateService.CheckForUpdateAsync(GetCurrentVersion());
+            _settingsService.Remember(settings => settings with { LastUpdateCheck = DateTime.Now });
 
             if (updateInfo is null)
             {
@@ -346,24 +338,17 @@ public partial class App : System.Windows.Application
                 return;
             }
 
-            if (_updateWindow?.IsVisible == true)
-            {
-                _updateWindow.Activate();
-                return;
-            }
-            _updateWindow = new UpdateNotificationWindow(_updateService, updateInfo, _settingsService);
-            _updateWindow.Closed += (_, _) => _updateWindow = null;
-            _updateWindow.Show();
+            ShowUpdateWindow(updateInfo, wasAskedFor: true);
         }
         catch (Exception ex)
         {
+            AppLog.Warn("update", "manual check failed", ex);
             var userMessage = ex switch
             {
                 HttpRequestException => "無法連接到更新伺服器，請檢查網路連線。",
                 TaskCanceledException => "連線逾時，請稍後再試。",
-                _ => $"檢查更新時發生錯誤，請稍後再試。"
+                _ => "檢查更新時發生錯誤，請稍後再試。"
             };
-            Debug.WriteLine($"[UPDATE] Manual check failed: {ex}");
             System.Windows.MessageBox.Show(
                 userMessage,
                 "更新錯誤",
@@ -376,15 +361,45 @@ public partial class App : System.Windows.Application
         }
     }
 
+    /// <param name="wasAskedFor">Otherwise the user may be typing, and Enter in this window installs the update.</param>
+    private void ShowUpdateWindow(UpdateInfo updateInfo, bool wasAskedFor)
+    {
+        if (_updateWindow is null)
+        {
+            _updateWindow = new UpdateNotificationWindow(_updateService, updateInfo, _settingsService) { ShowActivated = wasAskedFor };
+            _updateWindow.Closed += (_, _) => _updateWindow = null;
+            _updateWindow.Show();
+        }
+
+        if (wasAskedFor)
+            _updateWindow.Activate();
+    }
+
+    private static bool IsSameVersion(string tag, string otherTag) =>
+        string.Equals(tag.TrimStart('v', 'V'), otherTag.TrimStart('v', 'V'), StringComparison.OrdinalIgnoreCase);
+
     private static string GetCurrentVersion()
     {
         var version = typeof(App).Assembly.GetName().Version;
         return $"{version?.Major}.{version?.Minor}.{version?.Build}";
     }
 
-    public void ApplyAppTheme(string themeSetting)
+    // ── Theme ────────────────────────────────────────────────────────
+
+    /// <summary>Windows reports a switch between light and dark as a change of its general preferences.</summary>
+    private void OnUserPreferenceChanged(object sender, UserPreferenceChangedEventArgs e)
+    {
+        if (e.Category == UserPreferenceCategory.General)
+            Dispatcher.BeginInvoke(() => ApplyAppTheme(_settingsService.Load().Theme));
+    }
+
+    private void ApplyAppTheme(string themeSetting)
     {
         var isDark = ThemeHelper.ShouldUseDarkTheme(themeSetting);
+        if (isDark == _isDarkTheme)
+            return;
+        _isDarkTheme = isDark;
+
         var themeUri = isDark
             ? new Uri("Themes/JapaneseDark.xaml", UriKind.Relative)
             : new Uri("Themes/JapaneseLight.xaml", UriKind.Relative);
@@ -400,8 +415,9 @@ public partial class App : System.Windows.Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
         _hotkeyService?.Dispose();
-        _ttsService?.Dispose();
+        _ttsService.Dispose();
         _trayIconManager?.Dispose();
         base.OnExit(e);
     }

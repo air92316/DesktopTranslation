@@ -3,7 +3,7 @@ using DesktopTranslation.Models;
 namespace DesktopTranslation.Services;
 
 /// <summary>
-/// In-memory LRU cache of successful translations, keyed by engine + target language + source text.
+/// In-memory LRU cache of successful translations, keyed by engine + direction ("auto>zh-TW") + source text.
 /// Prevents re-hitting rate-limited free endpoints for text the user already translated
 /// (retry, swap back, re-selecting a language, re-opening the same clipboard content).
 /// </summary>
@@ -34,9 +34,9 @@ public sealed class TranslationCache
         }
     }
 
-    public bool TryGet(string engine, string targetLanguage, string text, out TranslationResult result)
+    public bool TryGet(string engine, string direction, string text, out TranslationResult result)
     {
-        var key = BuildKey(engine, targetLanguage, text);
+        var key = BuildKey(engine, direction, text);
         lock (_lock)
         {
             if (_index.TryGetValue(key, out var node))
@@ -53,12 +53,12 @@ public sealed class TranslationCache
     }
 
     /// <summary>Stores a result. Failed results are ignored so transient errors never get replayed.</summary>
-    public void Set(string engine, string targetLanguage, string text, TranslationResult result)
+    public void Set(string engine, string direction, string text, TranslationResult result)
     {
         if (!result.IsSuccess)
             return;
 
-        var key = BuildKey(engine, targetLanguage, text);
+        var key = BuildKey(engine, direction, text);
         lock (_lock)
         {
             if (_index.TryGetValue(key, out var existing))
@@ -88,6 +88,6 @@ public sealed class TranslationCache
         }
     }
 
-    private static string BuildKey(string engine, string targetLanguage, string text) =>
-        string.Concat(engine, KeySeparator, targetLanguage, KeySeparator, text);
+    private static string BuildKey(string engine, string direction, string text) =>
+        string.Concat(engine, KeySeparator, direction, KeySeparator, text);
 }

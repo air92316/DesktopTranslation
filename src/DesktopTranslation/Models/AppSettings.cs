@@ -2,12 +2,22 @@ namespace DesktopTranslation.Models;
 
 public record AppSettings
 {
+    /// <summary>Stands for "not adjusted": the model's own default is used instead of sending a value.</summary>
+    public const double DefaultLlmTemperature = 0.3;
+
     public double WindowX { get; init; } = 100;
     public double WindowY { get; init; } = 200;
     public double WindowWidth { get; init; } = 720;
     public double WindowHeight { get; init; } = 400;
     public bool AlwaysOnTop { get; init; } = true;
     public string Engine { get; init; } = "google";
+
+    /// <summary>What Chinese text is translated to: the last language the user picked for one.</summary>
+    public string ChineseTargetLanguage { get; init; } = "en";
+
+    /// <summary>Text and control size of the windows; 0 until the user changes it with Ctrl + mouse wheel.</summary>
+    public double UiScale { get; init; }
+
     public string LlmProvider { get; init; } = "claude";
     public string ApiKey { get; init; } = "";
     public bool AutoStart { get; init; } = false;
@@ -21,7 +31,7 @@ public record AppSettings
 
     public string LlmModel { get; init; } = "";
     public string LlmBaseUrl { get; init; } = "";
-    public double LlmTemperature { get; init; } = 0.3;
+    public double LlmTemperature { get; init; } = DefaultLlmTemperature;
     public int LlmMaxTokens { get; init; } = 2048;
     public string OpenAiApiKey { get; init; } = "";
     public string ClaudeApiKey { get; init; } = "";

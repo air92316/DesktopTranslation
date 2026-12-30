@@ -3,6 +3,7 @@ using System.IO;
 using System.Net.Http;
 using System.Windows;
 using System.Windows.Input;
+using DesktopTranslation.Helpers;
 using DesktopTranslation.Models;
 using DesktopTranslation.Services;
 
@@ -25,20 +26,7 @@ public partial class UpdateNotificationWindow : Window
         _updateInfo = updateInfo;
         _settingsService = settingsService;
         PopulateInfo();
-        Loaded += (_, _) => ApplyDpiScaling();
-    }
-
-    private void ApplyDpiScaling()
-    {
-        var scale = Helpers.Win32Interop.GetSystemDpiScale();
-        if (scale > 1.05)
-        {
-            var transform = new System.Windows.Media.ScaleTransform(scale, scale);
-            if (Content is FrameworkElement root)
-                root.LayoutTransform = transform;
-            Width *= scale;
-            Height *= scale;
-        }
+        UiScale.ApplyToDialog(this, settingsService.Load().UiScale);
     }
 
     private void PopulateInfo()
@@ -174,8 +162,7 @@ public partial class UpdateNotificationWindow : Window
 
     private void Skip_Click(object sender, RoutedEventArgs e)
     {
-        var settings = _settingsService.Load();
-        _settingsService.Save(settings with { SkippedVersion = _updateInfo.Version });
+        _settingsService.Remember(settings => settings with { SkippedVersion = _updateInfo.Version });
         Close();
     }
 

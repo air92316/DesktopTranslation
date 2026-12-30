@@ -17,7 +17,11 @@ public class TranslationServiceTests
         }
 
         public Task<TranslationResult> TranslateAsync(
-            string text, string targetLanguage, CancellationToken ct = default)
+            string text,
+            string targetLanguage,
+            string sourceLanguage = LanguageDetector.Auto,
+            IProgress<string>? partial = null,
+            CancellationToken ct = default)
         {
             return Task.FromResult(_result);
         }
@@ -28,7 +32,11 @@ public class TranslationServiceTests
         public string Name => "Throwing";
 
         public Task<TranslationResult> TranslateAsync(
-            string text, string targetLanguage, CancellationToken ct = default)
+            string text,
+            string targetLanguage,
+            string sourceLanguage = LanguageDetector.Auto,
+            IProgress<string>? partial = null,
+            CancellationToken ct = default)
         {
             throw new InvalidOperationException("Engine failure");
         }
@@ -153,7 +161,7 @@ public class TranslationServiceTests
         using var cts = new CancellationTokenSource();
         cts.Cancel(); // Cancel immediately
 
-        var result = await service.TranslateAsync("hello", "zh-TW", cts.Token);
+        var result = await service.TranslateAsync("hello", "zh-TW", ct: cts.Token);
 
         // The retry pipeline should catch the cancellation and return error
         Assert.False(result.IsSuccess);
@@ -206,7 +214,11 @@ public class TranslationServiceTests
         public string Name => "Slow";
 
         public async Task<TranslationResult> TranslateAsync(
-            string text, string targetLanguage, CancellationToken ct = default)
+            string text,
+            string targetLanguage,
+            string sourceLanguage = LanguageDetector.Auto,
+            IProgress<string>? partial = null,
+            CancellationToken ct = default)
         {
             await Task.Delay(TimeSpan.FromSeconds(30), ct);
             return new TranslationResult("done", "en", true);
@@ -229,7 +241,11 @@ public class TranslationServiceTests
         }
 
         public Task<TranslationResult> TranslateAsync(
-            string text, string targetLanguage, CancellationToken ct = default)
+            string text,
+            string targetLanguage,
+            string sourceLanguage = LanguageDetector.Auto,
+            IProgress<string>? partial = null,
+            CancellationToken ct = default)
         {
             CallCount++;
             if (_script.Count > 0)
@@ -463,5 +479,102 @@ public class TranslationServiceTests
 
         Assert.Equal("new", result.TranslatedText);
         Assert.Equal(1, second.CallCount);
+    }
+
+    // ── LLM fails → the free engine takes over ───────────────────────
+
+    private static (TranslationService Service, ScriptedEngine Llm, ScriptedEngine Free) CreateWithLlm(
+        params Func<TranslationResult>[] llmScript)
+    {
+        var llm = new ScriptedEngine(llmScript);
+        var free = new ScriptedEngine(() => new TranslationResult("free", "en", true));
+        var service = new TranslationService();
+        service.RegisterEngine(TranslationService.FreeEngineKey, free);
+        service.RegisterEngine(TranslationService.LlmEngineKey, llm);
+        service.SetEngine(TranslationService.LlmEngineKey);
+        return (service, llm, free);
+    }
+
+    [Theory]
+    [InlineData(ErrorKind.Quota)]
+    [InlineData(ErrorKind.ApiKey)]
+    [InlineData(ErrorKind.Busy)]
+    [InlineData(ErrorKind.Network)]
+    public async Task LlmFails_UserStillGetsAFreeTranslation_AndTheReason(ErrorKind reason)
+    {
+        var (service, _, _) = CreateWithLlm(() => Failure(reason));
+
+        var result = await service.TranslateAsync("hello", "zh-TW");
+
+        Assert.True(result.IsSuccess);
+        Assert.Equal("free", result.TranslatedText);
+        Assert.Equal(reason, result.FallbackReason);
+        Assert.Equal(TranslationService.LlmEngineKey, service.CurrentEngineName); // the choice itself stays
+    }
+
+    [Fact]
+    public async Task LlmJustFailed_IsNotAskedAgainForAWhile_ButTheReasonIsStillShown()
+    {
+        var (service, llm, _) = CreateWithLlm(() => Failure(ErrorKind.Quota));
+
+        await service.TranslateAsync("one", "zh-TW");
+        var second = await service.TranslateAsync("two", "zh-TW");
+
+        Assert.Equal(1, llm.CallCount);
+        Assert.Equal(ErrorKind.Quota, second.FallbackReason);
+    }
+
+    [Fact]
+    public async Task ForgetResults_AsksTheLlmAgain()
+    {
+        var (service, _, _) = CreateWithLlm(
+            () => Failure(ErrorKind.Busy), () => new TranslationResult("llm", "en", true));
+        await service.TranslateAsync("hello", "zh-TW");
+
+        service.ForgetResults(); // the user pressed "translate again"
+        var result = await service.TranslateAsync("hello", "zh-TW");
+
+        Assert.Equal("llm", result.TranslatedText);
+        Assert.Equal(ErrorKind.None, result.FallbackReason);
+    }
+
+    [Fact]
+    public async Task LlmRefusedOneText_TheNextTextGoesToTheLlmAgain()
+    {
+        var (service, _, _) = CreateWithLlm(
+            () => Failure(ErrorKind.Refused), () => new TranslationResult("llm", "en", true));
+
+        var refused = await service.TranslateAsync("one", "zh-TW");
+        var next = await service.TranslateAsync("two", "zh-TW");
+
+        Assert.Equal(ErrorKind.Refused, refused.FallbackReason);
+        Assert.Equal("llm", next.TranslatedText);
+    }
+
+    [Fact]
+    public async Task BothEnginesFail_ReportsWhatWentWrongWithTheLlm()
+    {
+        var service = new TranslationService();
+        service.RegisterEngine(TranslationService.FreeEngineKey, new ScriptedEngine(() => Failure(ErrorKind.RateLimit)));
+        service.RegisterEngine(TranslationService.LlmEngineKey, new ScriptedEngine(() => Failure(ErrorKind.ApiKey)));
+        service.SetEngine(TranslationService.LlmEngineKey);
+
+        var result = await service.TranslateAsync("hello", "zh-TW");
+
+        Assert.False(result.IsSuccess);
+        Assert.Equal(ErrorKind.ApiKey, result.ErrorKind);
+    }
+
+    [Fact]
+    public async Task VeryLongText_IsCutToTheLimit_AndMarkedAsCut()
+    {
+        var engine = new Integration.FakeTranslationEngine().WithDefaultTranslation("ok");
+        var service = new TranslationService();
+        service.RegisterEngine(TranslationService.FreeEngineKey, engine);
+
+        var result = await service.TranslateAsync(new string('a', TranslationService.MaxTextLength + 1), "zh-TW");
+
+        Assert.True(result.IsSourceCut);
+        Assert.Equal(TranslationService.MaxTextLength, engine.CallHistory[0].Text.Length);
     }
 }

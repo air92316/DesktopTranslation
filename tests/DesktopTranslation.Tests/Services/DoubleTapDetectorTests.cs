@@ -4,99 +4,87 @@ namespace DesktopTranslation.Tests.Services;
 
 public class DoubleTapDetectorTests
 {
-    [Fact]
-    public void SingleTap_ReturnsFalse()
-    {
-        var detector = new DoubleTapDetector(intervalMs: 400);
+    private readonly DoubleTapDetector _detector = new(intervalMs: 400);
 
-        Assert.False(detector.RecordTap());
+    private CopyTap Press(uint time, bool ctrl = true)
+    {
+        var tap = _detector.OnKeyDown(time, ctrl);
+        _detector.OnKeyUp();
+        return tap;
     }
 
     [Fact]
-    public void TwoTapsWithinInterval_ReturnsTrue()
+    public void TwoPressesWithinTheInterval_AreADoubleTap()
     {
-        var detector = new DoubleTapDetector(intervalMs: 1000);
-
-        // First tap
-        Assert.False(detector.RecordTap());
-
-        // Second tap within interval (we rely on the calls being < 1000ms apart)
-        Thread.Sleep(80);
-        Assert.True(detector.RecordTap());
+        Assert.Equal(CopyTap.First, Press(1000));
+        Assert.Equal(CopyTap.Second, Press(1200));
     }
 
     [Fact]
-    public void TwoTapsBeyondInterval_ReturnsFalse()
+    public void SlowPresses_AreNot_ButTheLaterOneCanStartANewPair()
     {
-        var detector = new DoubleTapDetector(intervalMs: 100);
+        Press(1000);
 
-        Assert.False(detector.RecordTap());
-
-        // Wait longer than interval
-        Thread.Sleep(150);
-        Assert.False(detector.RecordTap());
+        Assert.Equal(CopyTap.First, Press(1500));
+        Assert.Equal(CopyTap.Second, Press(1700));
     }
 
     [Fact]
-    public void TwoTapsUnder50ms_ReturnsFalse_KeyRepeatFiltering()
+    public void ThirdPress_StartsANewPair()
     {
-        // With a very large interval, taps under 50ms apart should still be rejected
-        var detector = new DoubleTapDetector(intervalMs: 5000);
+        Press(1000);
+        Press(1200);
 
-        Assert.False(detector.RecordTap());
-
-        // Immediate second tap (< 50ms = key repeat territory)
-        // No sleep at all to stay under 50ms
-        Assert.False(detector.RecordTap());
+        Assert.Equal(CopyTap.First, Press(1400));
+        Assert.Equal(CopyTap.Second, Press(1600));
     }
 
     [Fact]
-    public void TripleTap_SecondTriggers_ThirdDoesNot()
+    public void BouncingKey_IsNotADoubleTap()
     {
-        var detector = new DoubleTapDetector(intervalMs: 1000);
+        Press(1000);
 
-        // 1st tap
-        Assert.False(detector.RecordTap());
-
-        // 2nd tap - triggers double tap, resets state
-        Thread.Sleep(80);
-        Assert.True(detector.RecordTap());
-
-        // 3rd tap - starts fresh (previous was reset to MinValue), so no double tap
-        Thread.Sleep(80);
-        Assert.False(detector.RecordTap());
+        Assert.Equal(CopyTap.First, Press(1030));
     }
 
     [Fact]
-    public void UpdateInterval_ChangesThreshold()
+    public void HoldingTheKeyDown_IsOnePress()
     {
-        var detector = new DoubleTapDetector(intervalMs: 100);
-
-        Assert.False(detector.RecordTap());
-
-        // Wait longer than original interval but shorter than updated one
-        Thread.Sleep(150);
-
-        // With original 100ms interval this would be false.
-        // Update to 500ms so the 150ms gap still counts.
-        detector.UpdateInterval(500);
-        Assert.True(detector.RecordTap());
+        Assert.Equal(CopyTap.First, _detector.OnKeyDown(1000, isCtrlDown: true));
+        for (uint time = 1250; time < 3000; time += 33)
+            Assert.Equal(CopyTap.None, _detector.OnKeyDown(time, isCtrlDown: true));
     }
 
     [Fact]
-    public void AfterDoubleTap_StateResetsForNextSequence()
+    public void ReleaseThatWentUnseen_DoesNotSwallowTheNextPress()
     {
-        var detector = new DoubleTapDetector(intervalMs: 1000);
+        _detector.OnKeyDown(1000, isCtrlDown: true); // the release happened on the lock screen
 
-        // First double-tap sequence
-        Assert.False(detector.RecordTap());
-        Thread.Sleep(80);
-        Assert.True(detector.RecordTap());
+        Assert.Equal(CopyTap.First, Press(60_000));
+        Assert.Equal(CopyTap.Second, Press(60_200));
+    }
 
-        // New sequence after reset
-        Thread.Sleep(80);
-        Assert.False(detector.RecordTap()); // fresh start
-        Thread.Sleep(80);
-        Assert.True(detector.RecordTap()); // second double-tap
+    [Fact]
+    public void TypingTwoCs_IsNotACopy()
+    {
+        Assert.Equal(CopyTap.None, Press(1000, ctrl: false));
+        Assert.Equal(CopyTap.None, Press(1150, ctrl: false));
+    }
+
+    [Fact]
+    public void ClockWrappingAround_DoesNotBreakTheInterval()
+    {
+        Press(uint.MaxValue - 50);
+
+        Assert.Equal(CopyTap.Second, Press(150));
+    }
+
+    [Fact]
+    public void ChangedInterval_AppliesAtOnce()
+    {
+        _detector.UpdateInterval(800);
+        Press(1000);
+
+        Assert.Equal(CopyTap.Second, Press(1700));
     }
 }

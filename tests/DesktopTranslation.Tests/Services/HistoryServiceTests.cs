@@ -142,4 +142,74 @@ public class HistoryServiceTests
         Assert.Single(service.GetAll());
         Assert.Equal("", service.GetAll()[0].SourceText);
     }
+
+    [Fact]
+    public void Add_SameTextAgain_MovesToTheTopInsteadOfAppearingTwice()
+    {
+        var service = new HistoryService();
+        service.Add(Entry("first"));
+        service.Add(Entry("second"));
+        service.Add(Entry("first"));
+
+        Assert.Equal(new[] { "second", "first" }, service.GetAll().Select(entry => entry.SourceText));
+    }
+
+    [Fact]
+    public void Add_ReplaceNewest_KeepsOnlyTheFinishedSentence()
+    {
+        var service = new HistoryService();
+        service.Add(Entry("earlier"));
+        service.Add(Entry("I would li"));
+        service.Add(Entry("I would like tea"), replaceNewest: true);
+
+        Assert.Equal(new[] { "earlier", "I would like tea" }, service.GetAll().Select(entry => entry.SourceText));
+    }
+
+    [Fact]
+    public void File_KeepsEntriesAfterARestart_ButNotReadableForOthers()
+    {
+        using var file = new TemporaryFile();
+        new HistoryService(filePath: file.Path).Add(Entry("private mail"));
+
+        var restored = Assert.Single(new HistoryService(filePath: file.Path).GetAll());
+
+        Assert.Equal(Entry("private mail"), restored);
+        Assert.DoesNotContain("private mail", File.ReadAllText(file.Path));
+    }
+
+    [Fact]
+    public void File_Clear_AlsoRemovesTheTextFromDisk()
+    {
+        using var file = new TemporaryFile();
+        var service = new HistoryService(filePath: file.Path);
+        service.Add(Entry("private mail"));
+        service.Clear();
+
+        Assert.Empty(new HistoryService(filePath: file.Path).GetAll());
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("not what this app writes")]
+    public void File_Damaged_StartsEmptyAndWorks(string content)
+    {
+        using var file = new TemporaryFile();
+        File.WriteAllText(file.Path, content);
+
+        var service = new HistoryService(filePath: file.Path);
+        Assert.Empty(service.GetAll());
+
+        service.Add(Entry("new"));
+        Assert.Single(new HistoryService(filePath: file.Path).GetAll());
+    }
+
+    private static TranslationHistoryEntry Entry(string text) =>
+        new(text, "譯文", "en", "zh-TW", "Microsoft", new DateTime(2026, 12, 30, 12, 0, 0, DateTimeKind.Utc));
+
+    private sealed class TemporaryFile : IDisposable
+    {
+        public string Path { get; } = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"dt_history_{Guid.NewGuid():N}.dat");
+
+        public void Dispose() => File.Delete(Path);
+    }
 }

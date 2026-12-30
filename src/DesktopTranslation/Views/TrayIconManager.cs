@@ -1,6 +1,7 @@
 using System.Drawing;
 using System.IO;
 using System.Windows;
+using DesktopTranslation.Services;
 using WinForms = System.Windows.Forms;
 
 namespace DesktopTranslation.Views;
@@ -15,15 +16,15 @@ public class TrayIconManager : IDisposable
     private readonly Action _onCheckUpdate;
     private readonly Action _onExit;
 
+    /// <summary>The menu appears with the first call of <see cref="UpdateMenu"/>.</summary>
     public TrayIconManager(
+        Action onToggleWindow,
         Action onShowWindow,
         Action onOpenSettings,
         Action<string> onSwitchEngine,
         Action<bool> onToggleAutoStart,
         Action onCheckUpdate,
-        Action onExit,
-        bool autoStartEnabled,
-        string currentEngine)
+        Action onExit)
     {
         _onShowWindow = onShowWindow;
         _onOpenSettings = onOpenSettings;
@@ -36,47 +37,47 @@ public class TrayIconManager : IDisposable
         {
             Icon = CreateTrayIcon(),
             Text = "DesktopTranslation — 雙擊 Ctrl+C 翻譯",
-            Visible = true,
-            ContextMenuStrip = BuildContextMenu(autoStartEnabled, currentEngine)
+            Visible = true
         };
 
         _trayIcon.MouseClick += (_, e) =>
         {
             if (e.Button == WinForms.MouseButtons.Left)
-                _onShowWindow();
+                onToggleWindow();
         };
     }
 
-    public void UpdateMenu(bool autoStartEnabled, string currentEngine)
+    /// <param name="llmName">The provider chosen in the settings, e.g. "Claude".</param>
+    public void UpdateMenu(bool autoStartEnabled, string currentEngine, string llmName)
     {
         // Rebuilding is simplest, but the old strip owns native handles: release it explicitly,
         // otherwise every settings save / engine switch leaks one menu for the app's lifetime.
         var oldMenu = _trayIcon.ContextMenuStrip;
-        _trayIcon.ContextMenuStrip = BuildContextMenu(autoStartEnabled, currentEngine);
+        _trayIcon.ContextMenuStrip = BuildContextMenu(autoStartEnabled, currentEngine, llmName);
         oldMenu?.Dispose();
     }
 
-    private WinForms.ContextMenuStrip BuildContextMenu(bool autoStartEnabled, string currentEngine)
+    private WinForms.ContextMenuStrip BuildContextMenu(bool autoStartEnabled, string currentEngine, string llmName)
     {
         var menu = new WinForms.ContextMenuStrip();
 
         menu.Items.Add("顯示主視窗", null, (_, _) => _onShowWindow());
         menu.Items.Add(new WinForms.ToolStripSeparator());
 
-        var googleItem = new WinForms.ToolStripMenuItem("Google")
+        var freeItem = new WinForms.ToolStripMenuItem("免費翻譯")
         {
-            Checked = currentEngine == "google"
+            Checked = currentEngine == TranslationService.FreeEngineKey
         };
-        googleItem.Click += (_, _) => _onSwitchEngine("google");
+        freeItem.Click += (_, _) => _onSwitchEngine(TranslationService.FreeEngineKey);
 
-        var llmItem = new WinForms.ToolStripMenuItem("LLM")
+        var llmItem = new WinForms.ToolStripMenuItem(llmName)
         {
-            Checked = currentEngine == "llm"
+            Checked = currentEngine == TranslationService.LlmEngineKey
         };
-        llmItem.Click += (_, _) => _onSwitchEngine("llm");
+        llmItem.Click += (_, _) => _onSwitchEngine(TranslationService.LlmEngineKey);
 
         var engineMenu = new WinForms.ToolStripMenuItem("翻譯引擎");
-        engineMenu.DropDownItems.Add(googleItem);
+        engineMenu.DropDownItems.Add(freeItem);
         engineMenu.DropDownItems.Add(llmItem);
         menu.Items.Add(engineMenu);
 
@@ -101,8 +102,8 @@ public class TrayIconManager : IDisposable
                 "─────────────────────────\n" +
                 "桌面即時翻譯工具\n\n" +
                 "雙擊 Ctrl+C 即可將選取文字快速翻譯。\n" +
-                "支援 Google Translate 及 LLM（Claude / OpenAI / Gemini）引擎。\n" +
-                "自動偵測語言方向，中文翻英文、其他語言翻中文。\n\n" +
+                "免費翻譯不用設定；填 API Key 可以改用 Claude / OpenAI / Gemini。\n" +
+                "外文翻成繁體中文，中文翻成你上次選的語言。\n\n" +
                 "開發者：Ramen Cat Studio\n" +
                 "授權條款：MIT License\n" +
                 "技術棧：C# / .NET 8 / WPF\n\n" +

@@ -20,7 +20,7 @@ public class HistoryIntegrationTests
         var historyService = new HistoryService(maxEntries: 50);
 
         var input = "Hello world";
-        var targetLang = LanguageDetector.GetTargetLanguage(input);
+        var targetLang = LanguageDetector.GetTargetLanguage(LanguageDetector.Detect(input));
 
         // Act: translate, then add to history
         var result = await translationService.TranslateAsync(input, targetLang);
@@ -61,7 +61,7 @@ public class HistoryIntegrationTests
         // Act: translate each and record to history
         foreach (var (text, _) in inputs)
         {
-            var targetLang = LanguageDetector.GetTargetLanguage(text);
+            var targetLang = LanguageDetector.GetTargetLanguage(LanguageDetector.Detect(text));
             var result = await translationService.TranslateAsync(text, targetLang);
 
             historyService.Add(new TranslationHistoryEntry(

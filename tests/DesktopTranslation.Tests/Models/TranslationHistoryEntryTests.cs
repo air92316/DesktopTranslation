@@ -63,33 +63,6 @@ public class TranslationHistoryEntryTests
     }
 
     // ---------------------------------------------------------------------
-    // EngineDisplay
-    // ---------------------------------------------------------------------
-
-    [Theory]
-    [InlineData("google", "Google")]
-    [InlineData("llm", "LLM")]
-    public void EngineDisplay_KnownValues_FormattedForHumans(string input, string expected)
-    {
-        var entry = Make(engine: input);
-        Assert.Equal(expected, entry.EngineDisplay);
-    }
-
-    [Fact]
-    public void EngineDisplay_UnknownValue_TitleCasesFirstChar()
-    {
-        var entry = Make(engine: "deepl");
-        Assert.Equal("Deepl", entry.EngineDisplay);
-    }
-
-    [Fact]
-    public void EngineDisplay_EmptyString_ReturnsEmpty()
-    {
-        var entry = Make(engine: "");
-        Assert.Equal("", entry.EngineDisplay);
-    }
-
-    // ---------------------------------------------------------------------
     // Record equality — computed properties must NOT participate
     // ---------------------------------------------------------------------
 

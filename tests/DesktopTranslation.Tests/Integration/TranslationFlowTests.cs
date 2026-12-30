@@ -18,7 +18,7 @@ public class TranslationFlowTests
         var service = TestHelper.CreateTranslationService(("google", engine));
 
         var input = "Hello world";
-        var targetLang = LanguageDetector.GetTargetLanguage(input);
+        var targetLang = LanguageDetector.GetTargetLanguage(LanguageDetector.Detect(input));
 
         // Act
         var result = await service.TranslateAsync(input, targetLang);
@@ -42,7 +42,7 @@ public class TranslationFlowTests
         var service = TestHelper.CreateTranslationService(("google", engine));
 
         var input = "你好世界";
-        var targetLang = LanguageDetector.GetTargetLanguage(input);
+        var targetLang = LanguageDetector.GetTargetLanguage(LanguageDetector.Detect(input));
 
         // Act
         var result = await service.TranslateAsync(input, targetLang);
@@ -67,7 +67,7 @@ public class TranslationFlowTests
         var service = TestHelper.CreateTranslationService(("google", engine));
 
         var input = "こんにちは";
-        var targetLang = LanguageDetector.GetTargetLanguage(input);
+        var targetLang = LanguageDetector.GetTargetLanguage(LanguageDetector.Detect(input));
 
         // Act
         var result = await service.TranslateAsync(input, targetLang);
@@ -87,7 +87,7 @@ public class TranslationFlowTests
         var service = TestHelper.CreateTranslationService(("google", engine));
 
         var input = "這是test測試";
-        var targetLang = LanguageDetector.GetTargetLanguage(input);
+        var targetLang = LanguageDetector.GetTargetLanguage(LanguageDetector.Detect(input));
 
         // Act
         var result = await service.TranslateAsync(input, targetLang);
@@ -107,7 +107,7 @@ public class TranslationFlowTests
         var service = TestHelper.CreateTranslationService(("google", engine));
 
         var input = "Hello 你好 world";
-        var targetLang = LanguageDetector.GetTargetLanguage(input);
+        var targetLang = LanguageDetector.GetTargetLanguage(LanguageDetector.Detect(input));
 
         // Act
         var result = await service.TranslateAsync(input, targetLang);
@@ -130,7 +130,7 @@ public class TranslationFlowTests
             ("google", googleEngine), ("llm", llmEngine));
 
         var input = "Hello world";
-        var targetLang = LanguageDetector.GetTargetLanguage(input);
+        var targetLang = LanguageDetector.GetTargetLanguage(LanguageDetector.Detect(input));
 
         // Act 1: translate with google (default, set by CreateTranslationService)
         var result1 = await service.TranslateAsync(input, targetLang);
@@ -156,7 +156,7 @@ public class TranslationFlowTests
         var service = TestHelper.CreateTranslationService(("google", engine));
 
         var input = "";
-        var targetLang = LanguageDetector.GetTargetLanguage(input);
+        var targetLang = LanguageDetector.GetTargetLanguage(LanguageDetector.Detect(input));
 
         // Act
         var result = await service.TranslateAsync(input, targetLang);
@@ -176,7 +176,7 @@ public class TranslationFlowTests
         var service = TestHelper.CreateTranslationService(("google", engine));
 
         var input = "Hello world";
-        var targetLang = LanguageDetector.GetTargetLanguage(input);
+        var targetLang = LanguageDetector.GetTargetLanguage(LanguageDetector.Detect(input));
 
         // Act
         var result = await service.TranslateAsync(input, targetLang);
@@ -196,7 +196,7 @@ public class TranslationFlowTests
         var service = TestHelper.CreateTranslationService(("google", engine));
 
         var input = "日本語";
-        var targetLang = LanguageDetector.GetTargetLanguage(input);
+        var targetLang = LanguageDetector.GetTargetLanguage(LanguageDetector.Detect(input));
 
         // Act
         var result = await service.TranslateAsync(input, targetLang);

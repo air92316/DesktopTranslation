@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.IO;
 using System.Text.Json;
 using DesktopTranslation.Helpers;
@@ -20,6 +19,7 @@ public class SettingsService
 
     private readonly string _filePath;
     private readonly object _lock = new();
+    private AppSettings _lastKnown = new();
 
     public SettingsService(string? directory = null)
     {
@@ -27,8 +27,12 @@ public class SettingsService
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
             "DesktopTranslation");
         Directory.CreateDirectory(dir);
+        DataDirectory = dir;
         _filePath = Path.Combine(dir, "settings.json");
     }
+
+    /// <summary>Where the app keeps everything: settings, history and log.</summary>
+    public string DataDirectory { get; }
 
     public AppSettings Load()
     {
@@ -36,35 +40,42 @@ public class SettingsService
         {
             try
             {
-                if (!File.Exists(_filePath))
-                    return new AppSettings();
-
-                var json = File.ReadAllText(_filePath);
-                var settings = JsonSerializer.Deserialize<AppSettings>(json, JsonOptions)
-                               ?? new AppSettings();
-
-                settings = settings with
-                {
-                    ApiKey = DecryptOrPassthrough(settings.ApiKey),
-                    OpenAiApiKey = DecryptOrPassthrough(settings.OpenAiApiKey),
-                    ClaudeApiKey = DecryptOrPassthrough(settings.ClaudeApiKey),
-                    GeminiApiKey = DecryptOrPassthrough(settings.GeminiApiKey),
-                };
-
-                settings = Validate(settings);
-                settings = MigrateLegacyApiKey(settings);
-                return settings;
+                return _lastKnown = Read();
             }
-            catch (JsonException ex)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                Debug.WriteLine($"Settings JSON parse error: {ex.Message}");
-                return new AppSettings();
+                // Defaults would show an empty key on the settings page, and the next save would make that true.
+                AppLog.Warn("settings", "could not be read, using the last known ones", ex);
+                return _lastKnown;
             }
-            catch (IOException ex)
+        }
+    }
+
+    private AppSettings Read()
+    {
+        if (!File.Exists(_filePath))
+            return new AppSettings();
+
+        try
+        {
+            var json = File.ReadAllText(_filePath);
+            var settings = JsonSerializer.Deserialize<AppSettings>(json, JsonOptions)
+                           ?? new AppSettings();
+
+            settings = settings with
             {
-                Debug.WriteLine($"Settings file I/O error: {ex.Message}");
-                return new AppSettings();
-            }
+                ApiKey = DecryptOrPassthrough(settings.ApiKey),
+                OpenAiApiKey = DecryptOrPassthrough(settings.OpenAiApiKey),
+                ClaudeApiKey = DecryptOrPassthrough(settings.ClaudeApiKey),
+                GeminiApiKey = DecryptOrPassthrough(settings.GeminiApiKey),
+            };
+
+            return MigrateLegacyApiKey(Validate(settings));
+        }
+        catch (JsonException ex)
+        {
+            AppLog.Warn("settings", "file is damaged, using defaults", ex);
+            return new AppSettings();
         }
     }
 
@@ -82,7 +93,35 @@ public class SettingsService
             };
 
             var json = JsonSerializer.Serialize(toSave, JsonOptions);
-            File.WriteAllText(_filePath, json);
+            SafeFile.WriteAllText(_filePath, json);
+            _lastKnown = validated;
+        }
+    }
+
+    /// <summary>
+    /// Changes single values and leaves alone what another window has saved in the meantime. Throws when the file
+    /// is locked: what <see cref="Load"/> returns then may be out of date, and would replace newer values for good.
+    /// </summary>
+    public AppSettings Update(Func<AppSettings, AppSettings> change)
+    {
+        lock (_lock)
+        {
+            var updated = change(Read());
+            Save(updated);
+            return updated;
+        }
+    }
+
+    /// <summary>For what the program remembers on its own, like the window position: a failure is not worth a message.</summary>
+    public void Remember(Func<AppSettings, AppSettings> change)
+    {
+        try
+        {
+            Update(change);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            AppLog.Warn("settings", "could not be saved", ex);
         }
     }
 
@@ -143,6 +182,10 @@ public class SettingsService
             DoubleTapInterval = Math.Clamp(s.DoubleTapInterval, 100, 1000),
             TtsSpeed = Math.Clamp(s.TtsSpeed, 0.5, 3.0),
             Engine = ValidEngines.Contains(s.Engine) ? s.Engine : defaults.Engine,
+            ChineseTargetLanguage = LanguageOptions.IsOffered(s.ChineseTargetLanguage) && !LanguageDetector.IsChinese(s.ChineseTargetLanguage)
+                ? s.ChineseTargetLanguage
+                : defaults.ChineseTargetLanguage,
+            UiScale = s.UiScale > 0 ? Math.Clamp(s.UiScale, UiScale.Min, UiScale.Max) : 0,
             Theme = ValidThemes.Contains(s.Theme) ? s.Theme : defaults.Theme,
             LlmProvider = ValidProviders.Contains(s.LlmProvider) ? s.LlmProvider : defaults.LlmProvider,
             UpdateCheckIntervalHours = Math.Clamp(s.UpdateCheckIntervalHours, 1, 168),

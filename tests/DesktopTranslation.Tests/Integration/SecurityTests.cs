@@ -7,7 +7,6 @@ namespace DesktopTranslation.Tests.Integration;
 
 /// <summary>
 /// Security hardening tests:
-/// - Input truncation for clipboard text
 /// - LLM system prompt defensive instructions
 /// - Error messages do not leak sensitive information
 /// - Settings validation clamps dangerous values
@@ -26,50 +25,6 @@ public class SecurityTests : IDisposable
     {
         if (Directory.Exists(_tempDir))
             Directory.Delete(_tempDir, true);
-    }
-
-    // --- Input Truncation Tests ---
-
-    [Fact]
-    public async Task ClipboardService_MaxTextLength_Is10000()
-    {
-        // Verify the constant is defined correctly by checking source code behavior.
-        // ClipboardService.GetText() uses System.Windows.Clipboard which requires STA thread,
-        // so we test the truncation logic via TranslationService + LLM engine truncation instead.
-
-        // LlmTranslateEngine truncates at 5000 chars
-        // We verify the engine handles overly-long input gracefully
-        var longText = new string('A', 15000);
-        var engine = new FakeTranslationEngine("llm")
-            .WithDefaultTranslation("truncated result");
-        var service = TestHelper.CreateTranslationService(("llm", engine));
-
-        // The fake engine receives the text as-is from TranslationService,
-        // but real LlmTranslateEngine would truncate to MaxInputLength (5000)
-        var result = await service.TranslateAsync(longText, "zh-TW");
-
-        Assert.True(result.IsSuccess);
-        // Verify the engine received the full text (TranslationService doesn't truncate)
-        Assert.Equal(15000, engine.CallHistory[0].Text.Length);
-    }
-
-    [Fact]
-    public async Task LlmTranslateEngine_TruncatesInputAt5000Chars()
-    {
-        // We can't test the real LLM engine without API keys, but we can verify
-        // the MaxInputLength constant via the source code structure.
-        // This test documents the expected behavior.
-        var longInput = new string('x', 6000);
-
-        // TranslationService itself does NOT truncate (that's the engine's job)
-        var engine = new FakeTranslationEngine("test")
-            .WithDefaultTranslation("ok");
-        var service = TestHelper.CreateTranslationService(("test", engine));
-
-        var result = await service.TranslateAsync(longInput, "zh-TW");
-
-        Assert.True(result.IsSuccess);
-        Assert.Equal(6000, engine.CallHistory[0].Text.Length);
     }
 
     // --- LLM System Prompt Defensive Instructions ---
