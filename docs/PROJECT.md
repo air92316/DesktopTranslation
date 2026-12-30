@@ -170,7 +170,7 @@ DesktopTranslation/
 
 ## 測試
 
-- **總測試數**：408
+- **總測試數**：409
 - **單元測試**：Models、Services、Helpers、DoubleTapDetector
 - **整合測試**：翻譯流程、DPAPI 加密往返、歷史串接、安全驗證
 - **Build**：0 errors

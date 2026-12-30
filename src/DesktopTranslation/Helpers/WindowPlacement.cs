@@ -42,19 +42,27 @@ internal static class WindowPlacement
             height);
     }
 
+    /// <summary>
+    /// Asks Windows, because Window.IsActive is also true for a window that was shown but not allowed to come
+    /// to the front.
+    /// </summary>
+    public static bool IsInFront(Window window)
+    {
+        var handle = new WindowInteropHelper(window).Handle;
+        return handle != IntPtr.Zero && Win32Interop.GetForegroundWindow() == handle;
+    }
+
     /// <summary>Gives the window the keyboard, so that Esc and Ctrl+C work without a click first.</summary>
     public static void TakeFocus(Window window)
     {
         window.Activate();
-
-        var handle = new WindowInteropHelper(window).Handle;
-        if (Win32Interop.GetForegroundWindow() == handle)
+        if (IsInFront(window))
             return;
 
         // Windows only lets the program with the latest input come to the front. An empty mouse event counts as that.
         var input = new[] { new Win32Interop.INPUT { type = Win32Interop.INPUT_MOUSE } };
         Win32Interop.SendInput(1, input, Marshal.SizeOf<Win32Interop.INPUT>());
-        Win32Interop.SetForegroundWindow(handle);
+        Win32Interop.SetForegroundWindow(new WindowInteropHelper(window).Handle);
     }
 
     private static Int32Rect ToInt32Rect(Win32Interop.RECT rect) =>

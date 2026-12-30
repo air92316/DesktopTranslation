@@ -1,8 +1,11 @@
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
+using System.Windows.Interop;
 using System.Windows.Threading;
+using DesktopTranslation.Helpers;
 using DesktopTranslation.Models;
 using DesktopTranslation.Services;
 using DesktopTranslation.Tests.Integration;
@@ -114,7 +117,23 @@ public sealed class TranslationWindowTests : IDisposable
         Assert.Equal(Visibility.Collapsed, window.ResultNote.Visibility);
     });
 
+    /// <summary>Copies in the program that really is in front would otherwise be ignored as our own.</summary>
+    [Fact]
+    public Task WindowThatWindowsDidNotLetToTheFront_IsNotInFront() => OnUiThread(() =>
+    {
+        var window = CreateWindow(new FakeTranslationEngine());
+
+        SetActiveWindow(new WindowInteropHelper(window).EnsureHandle()); // all that showing it achieves in that case
+
+        Assert.True(window.IsActive);
+        Assert.False(WindowPlacement.IsInFront(window));
+        return Task.CompletedTask;
+    });
+
     // ── Tools ────────────────────────────────────────────────────────
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr SetActiveWindow(IntPtr window);
 
     private TranslationWindow CreateWindow(ITranslationEngine engine) => new(
         TestHelper.CreateTranslationService((TranslationService.FreeEngineKey, engine)),

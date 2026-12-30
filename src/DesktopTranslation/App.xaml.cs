@@ -178,7 +178,7 @@ public partial class App : System.Windows.Application
     /// Selected words are different: whoever copies those twice wants them translated.
     /// </summary>
     private bool IsCopyingFromOwnWindow() =>
-        Windows.OfType<Window>().Any(window => window.IsActive)
+        Windows.OfType<Window>().Any(WindowPlacement.IsInFront)
         && _translationWindow is not { IsActive: true, HasSelection: true };
 
     private TranslationWindow GetTranslationWindow() =>

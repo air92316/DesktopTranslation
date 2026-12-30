@@ -40,6 +40,12 @@ public partial class TranslationWindow : Window
     /// <summary>An input method that has been silent for this long must have ended without telling us.</summary>
     private static readonly TimeSpan CompositionTimeout = TimeSpan.FromSeconds(5);
 
+    /// <summary>
+    /// Who presses Ctrl+C three times instead of twice hits this window with the last one, and must not find
+    /// the translation on the clipboard instead of the text that was copied.
+    /// </summary>
+    private static readonly TimeSpan ExtraPressTime = TimeSpan.FromMilliseconds(500);
+
     /// <summary>Most free translations are back sooner, and the loading animation would only flicker.</summary>
     private static readonly TimeSpan LoadingDelay = TimeSpan.FromMilliseconds(250);
     private static readonly TimeSpan ProgressInterval = TimeSpan.FromMilliseconds(60);
@@ -64,6 +70,7 @@ public partial class TranslationWindow : Window
     private string _llmName = "";
     private double _uiScale = 1.0;
     private long? _compositionUpdatedAt;
+    private long _openedByCopyAt;
     private bool _isUpdatingControls;
     private bool _isHiding;
 
@@ -122,7 +129,8 @@ public partial class TranslationWindow : Window
                 break;
             // A repeated key is still held down from the copy that opened this window, and not meant for us.
             case Key.C when isCtrl && !HasSelection && !e.IsRepeat:
-                CopyResult();
+                if (Environment.TickCount64 - _openedByCopyAt > ExtraPressTime.TotalMilliseconds)
+                    CopyResult();
                 break;
             case Key.OemPlus or Key.Add when isCtrl:
                 ChangeUiScale(_uiScale + UiScale.Step);
@@ -159,6 +167,7 @@ public partial class TranslationWindow : Window
         StartOver();
         SetInputText(text);
         ShowInFront();
+        _openedByCopyAt = Environment.TickCount64;
         _ = TranslateAsync();
     }
 
